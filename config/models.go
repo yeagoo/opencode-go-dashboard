@@ -17,7 +17,6 @@ type Upstream string
 
 const (
 	UpstreamGo     Upstream = "go"
-	UpstreamZen    Upstream = "zen"
 	UpstreamOllama Upstream = "ollama"
 )
 
@@ -366,8 +365,6 @@ func BaseURLFor(u Upstream) string {
 	switch u {
 	case UpstreamGo:
 		return c.GoBaseURL
-	case UpstreamZen:
-		return c.ZenBaseURL
 	case UpstreamOllama:
 		return c.OllamaBaseURL
 	default:
@@ -753,17 +750,17 @@ func sortModelRoutes(ms []ModelRoute) {
 }
 
 // ValidUpstreams contains all recognized upstream channel names in default priority order.
-var ValidUpstreams = []Upstream{UpstreamGo, UpstreamZen, UpstreamOllama}
+var ValidUpstreams = []Upstream{UpstreamGo, UpstreamOllama}
 
 // IsValidUpstream returns true if the given upstream is recognized.
 func IsValidUpstream(u Upstream) bool {
-	return u == UpstreamGo || u == UpstreamZen || u == UpstreamOllama
+	return u == UpstreamGo || u == UpstreamOllama
 }
 
 // ValidateModelRoute checks invariants on a fully-merged ModelRoute.
 func ValidateModelRoute(m ModelRoute) error {
 	if !IsValidUpstream(m.Upstream) {
-		return fmt.Errorf("invalid primary upstream %q (valid: go, zen, ollama)", m.Upstream)
+		return fmt.Errorf("invalid primary upstream %q (valid: go, ollama)", m.Upstream)
 	}
 	if len(m.Upstreams) == 0 {
 		return fmt.Errorf("upstreams list must not be empty")
@@ -771,7 +768,7 @@ func ValidateModelRoute(m ModelRoute) error {
 	upstreamSet := make(map[Upstream]bool, len(m.Upstreams))
 	for _, u := range m.Upstreams {
 		if !IsValidUpstream(u) {
-			return fmt.Errorf("invalid upstream %q in upstreams list (valid: go, zen, ollama)", u)
+			return fmt.Errorf("invalid upstream %q in upstreams list (valid: go, ollama)", u)
 		}
 		upstreamSet[u] = true
 	}
@@ -780,7 +777,7 @@ func ValidateModelRoute(m ModelRoute) error {
 	}
 	for k := range m.UpstreamGroups {
 		if !IsValidUpstream(k) {
-			return fmt.Errorf("invalid upstream %q in upstream_groups keys (valid: go, zen, ollama)", k)
+			return fmt.Errorf("invalid upstream %q in upstream_groups keys (valid: go, ollama)", k)
 		}
 		if !upstreamSet[k] {
 			return fmt.Errorf("upstream_groups key %q not found in upstreams list %v", k, m.Upstreams)
@@ -788,7 +785,7 @@ func ValidateModelRoute(m ModelRoute) error {
 	}
 	for k := range m.Targets {
 		if !IsValidUpstream(k) {
-			return fmt.Errorf("invalid upstream %q in targets keys (valid: go, zen, ollama)", k)
+			return fmt.Errorf("invalid upstream %q in targets keys (valid: go, ollama)", k)
 		}
 		if !upstreamSet[k] {
 			return fmt.Errorf("targets key %q not found in upstreams list %v", k, m.Upstreams)
@@ -803,7 +800,7 @@ func ValidateAndNormalizeUpstreams(upstreams []Upstream, groups map[Upstream]str
 	out := make([]Upstream, 0, len(upstreams))
 	for _, u := range upstreams {
 		if !IsValidUpstream(u) {
-			return nil, fmt.Errorf("unknown upstream %q (valid: go, zen, ollama)", u)
+			return nil, fmt.Errorf("unknown upstream %q (valid: go, ollama)", u)
 		}
 		if seen[u] {
 			continue
@@ -816,7 +813,7 @@ func ValidateAndNormalizeUpstreams(upstreams []Upstream, groups map[Upstream]str
 	}
 	for k, v := range groups {
 		if !IsValidUpstream(k) {
-			return nil, fmt.Errorf("unknown upstream group key %q (valid: go, zen, ollama)", k)
+			return nil, fmt.Errorf("unknown upstream group key %q (valid: go, ollama)", k)
 		}
 		if strings.TrimSpace(v) == "" {
 			return nil, fmt.Errorf("upstream group %q has empty value", k)

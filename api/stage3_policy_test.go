@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,13 +19,13 @@ import (
 	"github.com/yeagoo/opencode-go-dashboard/store"
 )
 
-func TestStage3PaygFallbackDailyBudgetAllowedModelsAndConsolidatedAttempts(t *testing.T) {
+func TestStage3AllowedChannelsAllowedModelsAndConsolidatedAttempts(t *testing.T) {
 	if err := store.InitForTest("file:stage3_policy_gating?mode=memory&cache=shared"); err != nil {
 		t.Fatalf("init db: %v", err)
 	}
 	gin.SetMode(gin.TestMode)
 
-	var goCalls, zenCalls, ollamaCalls atomic.Int32
+	var goCalls, ollamaCalls atomic.Int32
 	goSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		goCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
@@ -32,13 +33,6 @@ func TestStage3PaygFallbackDailyBudgetAllowedModelsAndConsolidatedAttempts(t *te
 		_, _ = w.Write([]byte(`{"error":{"message":"go rolling rate limited"}}`))
 	}))
 	defer goSrv.Close()
-
-	zenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		zenCalls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"chatcmpl-zen","object":"chat.completion","model":"zen-m","choices":[{"index":0,"message":{"role":"assistant","content":"from-zen"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}`))
-	}))
-	defer zenSrv.Close()
 
 	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ollamaCalls.Add(1)
@@ -48,20 +42,9 @@ func TestStage3PaygFallbackDailyBudgetAllowedModelsAndConsolidatedAttempts(t *te
 	defer ollamaSrv.Close()
 
 	cfg := config.Get()
-	oldGo, oldZen, oldOl := cfg.GoBaseURL, cfg.ZenBaseURL, cfg.OllamaBaseURL
-	cfg.GoBaseURL, cfg.ZenBaseURL, cfg.OllamaBaseURL = goSrv.URL, zenSrv.URL, ollamaSrv.URL
-	defer func() { cfg.GoBaseURL, cfg.ZenBaseURL, cfg.OllamaBaseURL = oldGo, oldZen, oldOl }()
-
-	config.RegisterModel(config.ModelRoute{
-		ID:        "s3-go-zen-model",
-		Name:      "S3 Go Zen",
-		Upstream:  config.UpstreamGo,
-		Upstreams: []config.Upstream{config.UpstreamGo, config.UpstreamZen},
-		Protocol:  config.ProtocolChat,
-		RealModel: "s3-m",
-		Pricing:   map[string]string{"prompt": "0.00001", "completion": "0.00002"}, // high unit price to trigger $0.01 daily limit in 1 call
-	})
-	defer config.RemoveModel("s3-go-zen-model")
+	oldGo, oldOl := cfg.GoBaseURL, cfg.OllamaBaseURL
+	cfg.GoBaseURL, cfg.OllamaBaseURL = goSrv.URL, ollamaSrv.URL
+	defer func() { cfg.GoBaseURL, cfg.OllamaBaseURL = oldGo, oldOl }()
 
 	config.RegisterModel(config.ModelRoute{
 		ID:        "s3-go-ol-model",
@@ -73,102 +56,64 @@ func TestStage3PaygFallbackDailyBudgetAllowedModelsAndConsolidatedAttempts(t *te
 	})
 	defer config.RemoveModel("s3-go-ol-model")
 
+	config.RegisterModel(config.ModelRoute{
+		ID:        "s3-disallowed-model",
+		Name:      "S3 Disallowed",
+		Upstream:  config.UpstreamGo,
+		Upstreams: []config.Upstream{config.UpstreamGo},
+		Protocol:  config.ProtocolChat,
+		RealModel: "s3-dis",
+	})
+	defer config.RemoveModel("s3-disallowed-model")
+
 	goKey := mustSeedKey(t, "k-go-1", "go", "go-1")
-	_ = mustSeedKey(t, "k-zen-1", "zen", "zen-1")
 	_ = mustSeedKey(t, "k-ol-1", "ollama", "ol-1")
 
-	// Token 1: PAYG fallback disabled, allowed_models only allows s3-go-zen-model
-	tokNoPayg, err := pool.CreateToken("no-payg", "go,zen", 0, nil,
-		pool.WithPaygFallback(false),
-		pool.WithAllowedModels([]string{"s3-go-zen-model"}),
+	// Token 1: allowed_channels only go, allowed_models only s3-go-ol-model.
+	tokGoOnly, err := pool.CreateToken("go-only", "go", 0, nil,
+		pool.WithAllowedModels([]string{"s3-go-ol-model"}),
 	)
 	if err != nil {
-		t.Fatalf("create tokNoPayg: %v", err)
+		t.Fatalf("create tokGoOnly: %v", err)
 	}
 
-	// Token 2: PAYG fallback enabled + $0.005 UTC daily cap (5_000_000 nano)
-	tokBudget, err := pool.CreateToken("budget-payg", "go,zen,ollama", 0, nil,
-		pool.WithPaygFallback(true),
-		pool.WithDailyCostLimitNano(5_000_000),
-	)
+	// Token 2: allows both go and ollama.
+	tokBoth, err := pool.CreateToken("go-ollama", "go,ollama", 0, nil)
 	if err != nil {
-		t.Fatalf("create tokBudget: %v", err)
+		t.Fatalf("create tokBoth: %v", err)
 	}
 
 	picker := pool.NewPicker()
 	r := NewRouter(picker)
 
-	// 1. Model not in allowed_models -> 403 model_not_allowed, 0 upstream hits
+	// 1. Model not in allowed_models -> 403 model_not_allowed, 0 upstream hits.
 	reqDisallowed := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"s3-go-ol-model","messages":[{"role":"user","content":"hi"}]}`))
-	reqDisallowed.Header.Set("Authorization", "Bearer "+tokNoPayg.Token)
+		strings.NewReader(`{"model":"s3-disallowed-model","messages":[{"role":"user","content":"hi"}]}`))
+	reqDisallowed.Header.Set("Authorization", "Bearer "+tokGoOnly.Token)
 	wDis := httptest.NewRecorder()
 	r.ServeHTTP(wDis, reqDisallowed)
 	if wDis.Code != http.StatusForbidden || !strings.Contains(wDis.Body.String(), "model_not_allowed") {
 		t.Fatalf("expected 403 model_not_allowed, got %d: %s", wDis.Code, wDis.Body.String())
 	}
 
-	// 2. go fails 429, allow_payg_fallback=false -> MUST preserve go 429 and NEVER hit zen
-	reqNoPayg := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"s3-go-zen-model","messages":[{"role":"user","content":"hi"}]}`))
-	reqNoPayg.Header.Set("Authorization", "Bearer "+tokNoPayg.Token)
-	wNoPayg := httptest.NewRecorder()
-	r.ServeHTTP(wNoPayg, reqNoPayg)
-	if wNoPayg.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected preserved go 429 when PAYG fallback disabled, got %d: %s", wNoPayg.Code, wNoPayg.Body.String())
+	// 2. go fails 429 and tokGoOnly does not permit ollama -> preserves 429 and never hits ollama.
+	reqGoOnly := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"s3-go-ol-model","messages":[{"role":"user","content":"hi"}]}`))
+	reqGoOnly.Header.Set("Authorization", "Bearer "+tokGoOnly.Token)
+	wGoOnly := httptest.NewRecorder()
+	r.ServeHTTP(wGoOnly, reqGoOnly)
+	if wGoOnly.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected preserved go 429 when ollama not allowed, got %d: %s", wGoOnly.Code, wGoOnly.Body.String())
 	}
-	if zenCalls.Load() != 0 {
-		t.Fatalf("zen upstream MUST NOT be called when allow_payg_fallback=false (calls=%d)", zenCalls.Load())
-	}
-
-	// 3. tokBudget has allow_payg_fallback=true -> fails over to zen (costs $0.02 > $0.005 cap)
-	reqPayg := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"s3-go-zen-model","messages":[{"role":"user","content":"hi"}]}`))
-	reqPayg.Header.Set("Authorization", "Bearer "+tokBudget.Token)
-	wPayg := httptest.NewRecorder()
-	r.ServeHTTP(wPayg, reqPayg)
-	if wPayg.Code != http.StatusOK || !strings.Contains(wPayg.Body.String(), "from-zen") {
-		t.Fatalf("expected zen failover 200, got %d: %s", wPayg.Code, wPayg.Body.String())
-	}
-	if zenCalls.Load() != 1 {
-		t.Fatalf("expected 1 zen call, got %d", zenCalls.Load())
-	}
-	store.FlushUsageLogs(context.Background())
-
-	// 4. Subsequent request on tokBudget reaches daily_cost_limit_nano -> zen blocked, preserves go 429
-	reqOverBudget := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"s3-go-zen-model","messages":[{"role":"user","content":"hi"}]}`))
-	reqOverBudget.Header.Set("Authorization", "Bearer "+tokBudget.Token)
-	wOver := httptest.NewRecorder()
-	r.ServeHTTP(wOver, reqOverBudget)
-	if zenCalls.Load() != 1 {
-		t.Fatalf("zen upstream MUST NOT be called after daily UTC cost limit reached (calls=%d)", zenCalls.Load())
+	if ollamaCalls.Load() != 0 {
+		t.Fatalf("ollama upstream MUST NOT be called when disallowed (calls=%d)", ollamaCalls.Load())
 	}
 
-	// Also verify direct zen-only attempt returns 429 daily_cost_limit_exceeded
-	config.RegisterModel(config.ModelRoute{
-		ID:       "s3-zen-only",
-		Name:     "S3 Zen Only",
-		Upstream: config.UpstreamZen,
-		Upstreams: []config.Upstream{config.UpstreamZen},
-		Protocol: config.ProtocolChat,
-		RealModel: "s3-zen-only",
-	})
-	defer config.RemoveModel("s3-zen-only")
-	reqZenDirect := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"s3-zen-only","messages":[{"role":"user","content":"hi"}]}`))
-	reqZenDirect.Header.Set("Authorization", "Bearer "+tokBudget.Token)
-	wZenDirect := httptest.NewRecorder()
-	r.ServeHTTP(wZenDirect, reqZenDirect)
-	if wZenDirect.Code != http.StatusTooManyRequests || !strings.Contains(wZenDirect.Body.String(), "daily_cost_limit_exceeded") {
-		t.Fatalf("expected 429 daily_cost_limit_exceeded, got %d: %s", wZenDirect.Code, wZenDirect.Body.String())
-	}
-
-	// 5. Consolidated single usage_logs row + 2 request_attempts across go -> ollama
+	// 3. Consolidated single usage_logs row + 2 request_attempts across go -> ollama.
 	picker.ResetCooldown(goKey.ID)
 	reqConsolidated := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"s3-go-ol-model","messages":[{"role":"user","content":"hi"}]}`))
-	reqConsolidated.Header.Set("Authorization", "Bearer "+tokBudget.Token)
+	reqConsolidated.Header.Set("Authorization", "Bearer "+tokBoth.Token)
 	wCons := httptest.NewRecorder()
 	r.ServeHTTP(wCons, reqConsolidated)
 	if wCons.Code != http.StatusOK || !strings.Contains(wCons.Body.String(), "from-ollama") {
@@ -176,75 +121,347 @@ func TestStage3PaygFallbackDailyBudgetAllowedModelsAndConsolidatedAttempts(t *te
 	}
 	store.FlushUsageLogs(context.Background())
 	res, err := store.QueryUsageLogs(context.Background(), store.UsageFilter{Model: "s3-go-ol-model", Page: 1, PageSize: 10})
-	if err != nil || len(res.Items) != 1 {
-		t.Fatalf("expected 1 consolidated usage log for s3-go-ol-model, got %#v (%v)", res.Items, err)
+	if err != nil || len(res.Items) != 2 {
+		t.Fatalf("expected 2 usage logs (go-only + consolidated), got %#v (%v)", res.Items, err)
 	}
-	row := res.Items[0]
-	if row.AttemptCount != 2 || row.FinalChannel != "ollama" || row.StatusCode != 200 {
-		t.Fatalf("unexpected consolidated log fields: %#v", row)
+	var consolidated *store.UsageLog
+	for i := range res.Items {
+		if res.Items[i].StatusCode == 200 {
+			consolidated = &res.Items[i]
+		}
 	}
-	atts, err := store.GetUsageLogAttempts(context.Background(), row.RequestID)
+	if consolidated == nil || consolidated.AttemptCount != 2 || consolidated.FinalChannel != "ollama" {
+		t.Fatalf("unexpected consolidated log fields: %#v", consolidated)
+	}
+	atts, err := store.GetUsageLogAttempts(context.Background(), consolidated.RequestID)
 	if err != nil || len(atts) != 2 || atts[0].Channel != "go" || atts[0].StatusCode != 429 || atts[1].Channel != "ollama" || atts[1].StatusCode != 200 {
 		t.Fatalf("unexpected request_attempts rows: %#v (%v)", atts, err)
 	}
 }
 
-func TestStage3OutcomeUnknownNonReplayAcrossChannels(t *testing.T) {
+func TestStage3OutcomeUnknownTimeoutAndPostWriteEOFNonReplay(t *testing.T) {
 	if err := store.InitForTest("file:stage3_outcome_unknown?mode=memory&cache=shared"); err != nil {
 		t.Fatalf("init db: %v", err)
 	}
 	gin.SetMode(gin.TestMode)
 
-	var zenHits atomic.Int32
-	slowGoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-time.After(3 * time.Second):
-		}
-	}))
-	defer slowGoSrv.Close()
+	// Subtest A: Post-send timeout -> 504 OutcomeUnknown, never replays.
+	t.Run("timeout", func(t *testing.T) {
+		var olHits atomic.Int32
+		slowGoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		defer slowGoSrv.Close()
 
-	zenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		zenHits.Add(1)
-		_, _ = w.Write([]byte(`{}`))
+		olSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			olHits.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer olSrv.Close()
+
+		cfg := config.Get()
+		oldGo, oldOl, oldTimeout := cfg.GoBaseURL, cfg.OllamaBaseURL, cfg.UpstreamTimeout
+		cfg.GoBaseURL, cfg.OllamaBaseURL, cfg.UpstreamTimeout = slowGoSrv.URL, olSrv.URL, 1
+		defer func() { cfg.GoBaseURL, cfg.OllamaBaseURL, cfg.UpstreamTimeout = oldGo, oldOl, oldTimeout }()
+
+		config.RegisterModel(config.ModelRoute{
+			ID:        "s3-timeout-model",
+			Name:      "S3 Timeout",
+			Upstream:  config.UpstreamGo,
+			Upstreams: []config.Upstream{config.UpstreamGo, config.UpstreamOllama},
+			Protocol:  config.ProtocolChat,
+			RealModel: "m",
+		})
+		defer config.RemoveModel("s3-timeout-model")
+
+		_ = mustSeedKey(t, "go-timeout-key", "go", "go")
+		_ = mustSeedKey(t, "ol-never-hit-key", "ollama", "ol")
+		tok, _ := pool.CreateToken("timeout-tok", "", 0, nil)
+
+		r := NewRouter(pool.NewPicker())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"s3-timeout-model","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+tok.Token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusGatewayTimeout {
+			t.Fatalf("expected 504 on post-send timeout, got %d: %s", w.Code, w.Body.String())
+		}
+		if olHits.Load() != 0 {
+			t.Fatalf("fallback channel MUST NOT be replayed after outcome_unknown timeout (hits=%d)", olHits.Load())
+		}
+		logs := mustAllUsageLogs(t)
+		if len(logs) != 1 || logs[0].OutcomeStatus != store.OutcomeUnknown || logs[0].AttemptCount != 1 {
+			t.Fatalf("expected 1 OutcomeUnknown log with AttemptCount=1, got %#v", logs)
+		}
+	})
+
+	// Subtest B: Post-write EOF (request received by server, socket closed abruptly) -> 502 OutcomeUnknown, NEVER replayed.
+	t.Run("post_write_eof_never_replayed", func(t *testing.T) {
+		if err := store.InitForTest("file:stage3_post_write_eof?mode=memory&cache=shared"); err != nil {
+			t.Fatalf("init db: %v", err)
+		}
+		var olHits atomic.Int32
+		eofGoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}))
+		defer eofGoSrv.Close()
+
+		olSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			olHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":"ok","choices":[{"message":{"role":"assistant","content":"replayed"}}]}`))
+		}))
+		defer olSrv.Close()
+
+		cfg := config.Get()
+		oldGo, oldOl := cfg.GoBaseURL, cfg.OllamaBaseURL
+		cfg.GoBaseURL, cfg.OllamaBaseURL = eofGoSrv.URL, olSrv.URL
+		defer func() { cfg.GoBaseURL, cfg.OllamaBaseURL = oldGo, oldOl }()
+
+		config.RegisterModel(config.ModelRoute{
+			ID:        "s3-eof-model",
+			Upstream:  config.UpstreamGo,
+			Upstreams: []config.Upstream{config.UpstreamGo, config.UpstreamOllama},
+			Protocol:  config.ProtocolChat,
+			RealModel: "m",
+		})
+		defer config.RemoveModel("s3-eof-model")
+
+		_ = mustSeedKey(t, "go-eof-key", "go", "go-eof")
+		_ = mustSeedKey(t, "ol-never-eof-key", "ollama", "ol-eof")
+		tok, _ := pool.CreateToken("eof-tok", "go,ollama", 0, nil)
+
+		r := NewRouter(pool.NewPicker())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"s3-eof-model","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+tok.Token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 on post-write EOF, got %d: %s", w.Code, w.Body.String())
+		}
+		if olHits.Load() != 0 {
+			t.Fatalf("MUST NOT replay after request bytes transmitted (olHits=%d)", olHits.Load())
+		}
+		logs := mustAllUsageLogs(t)
+		if len(logs) != 1 || logs[0].OutcomeStatus != store.OutcomeUnknown || logs[0].ErrorType != "upstream_outcome_unknown" {
+			t.Fatalf("expected OutcomeUnknown log, got %#v", logs)
+		}
+	})
+
+	// Subtest C: Pre-write TCP dial refused MUST still safely replay to healthy fallback channel.
+	t.Run("pre_dial_failure_still_replays", func(t *testing.T) {
+		if err := store.InitForTest("file:stage3_pre_dial?mode=memory&cache=shared"); err != nil {
+			t.Fatalf("init db: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		closedAddr := "http://" + ln.Addr().String()
+		_ = ln.Close()
+
+		olSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ok","choices":[{"message":{"role":"assistant","content":"recovered-after-dial-fail"}}]}`))
+		}))
+		defer olSrv.Close()
+
+		cfg := config.Get()
+		oldGo, oldOl := cfg.GoBaseURL, cfg.OllamaBaseURL
+		cfg.GoBaseURL, cfg.OllamaBaseURL = closedAddr, olSrv.URL
+		defer func() { cfg.GoBaseURL, cfg.OllamaBaseURL = oldGo, oldOl }()
+
+		config.RegisterModel(config.ModelRoute{
+			ID:        "s3-dial-model",
+			Upstream:  config.UpstreamGo,
+			Upstreams: []config.Upstream{config.UpstreamGo, config.UpstreamOllama},
+			Protocol:  config.ProtocolChat,
+			RealModel: "m",
+		})
+		defer config.RemoveModel("s3-dial-model")
+
+		_ = mustSeedKey(t, "go-dial-key", "go", "go-dial")
+		_ = mustSeedKey(t, "ol-dial-key", "ollama", "ol-dial")
+		tok, _ := pool.CreateToken("dial-tok", "go,ollama", 0, nil)
+
+		r := NewRouter(pool.NewPicker())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"s3-dial-model","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+tok.Token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "recovered-after-dial-fail") {
+			t.Fatalf("expected 200 failover after pre-write dial error, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+func TestStage3PreUpstreamFailureReleasesMaxRequestsReservation(t *testing.T) {
+	if err := store.InitForTest("file:stage3_req_reserve?mode=memory&cache=shared"); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	gin.SetMode(gin.TestMode)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
 	}))
-	defer zenSrv.Close()
+	defer srv.Close()
 
 	cfg := config.Get()
-	oldGo, oldZen, oldTimeout := cfg.GoBaseURL, cfg.ZenBaseURL, cfg.UpstreamTimeout
-	cfg.GoBaseURL, cfg.ZenBaseURL, cfg.UpstreamTimeout = slowGoSrv.URL, zenSrv.URL, 1
-	defer func() { cfg.GoBaseURL, cfg.ZenBaseURL, cfg.UpstreamTimeout = oldGo, oldZen, oldTimeout }()
+	oldGo := cfg.GoBaseURL
+	cfg.GoBaseURL = srv.URL
+	defer func() { cfg.GoBaseURL = oldGo }()
 
 	config.RegisterModel(config.ModelRoute{
-		ID:        "s3-timeout-model",
-		Name:      "S3 Timeout",
+		ID:        "s3-reserve-model",
 		Upstream:  config.UpstreamGo,
-		Upstreams: []config.Upstream{config.UpstreamGo, config.UpstreamZen},
+		Upstreams: []config.Upstream{config.UpstreamGo},
 		Protocol:  config.ProtocolChat,
-		RealModel: "m",
+		RealModel: "s3-reserve-model",
 	})
-	defer config.RemoveModel("s3-timeout-model")
+	defer config.RemoveModel("s3-reserve-model")
 
-	_ = mustSeedKey(t, "go-timeout-key", "go", "go")
-	_ = mustSeedKey(t, "zen-never-hit-key", "zen", "zen")
-	tok, _ := pool.CreateToken("timeout-tok", "", 0, nil, pool.WithPaygFallback(true))
+	k := mustSeedKey(t, "go-res-key", "go", "res")
+	tok, err := pool.CreateToken("res-tok", "go", 0, nil, pool.WithMaxRequests(2), pool.WithAllowedModels([]string{"s3-reserve-model"}))
+	if err != nil {
+		t.Fatalf("create tok: %v", err)
+	}
 
 	r := NewRouter(pool.NewPicker())
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"s3-timeout-model","messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Authorization", "Bearer "+tok.Token)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
 
-	if w.Code != http.StatusGatewayTimeout {
-		t.Fatalf("expected 504 on post-send timeout, got %d: %s", w.Code, w.Body.String())
+	// 1. Unsupported Content-Encoding -> 415 from ReadClientRequestBody
+	reqBadEnc := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	reqBadEnc.Header.Set("Authorization", "Bearer "+tok.Token)
+	reqBadEnc.Header.Set("Content-Encoding", "br")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, reqBadEnc)
+	if w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415, got %d", w.Code)
 	}
-	if zenHits.Load() != 0 {
-		t.Fatalf("zen PAYG channel MUST NOT be replayed after outcome_unknown timeout (hits=%d)", zenHits.Load())
+
+	// 2. Missing model -> 404
+	reqMissing := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"missing-m","messages":[]}`))
+	reqMissing.Header.Set("Authorization", "Bearer "+tok.Token)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, reqMissing)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", w.Code)
 	}
-	logs := mustAllUsageLogs(t)
-	if len(logs) != 1 || logs[0].OutcomeStatus != store.OutcomeUnknown || logs[0].AttemptCount != 1 {
-		t.Fatalf("expected 1 OutcomeUnknown log with AttemptCount=1, got %#v", logs)
+
+	// 3. No healthy keys -> 503 inside proxyGoUpstream before dispatch
+	_, _ = store.ToggleKey(k.ID) // disable key
+	reqNoKey := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"s3-reserve-model","messages":[{"role":"user","content":"hi"}]}`))
+	reqNoKey.Header.Set("Authorization", "Bearer "+tok.Token)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, reqNoKey)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 no healthy key, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 4. Preflight reject (previous_response_id on chat->chat/messages) -> 422
+	_, _ = store.ToggleKey(k.ID) // re-enable
+	config.RegisterModel(config.ModelRoute{
+		ID:        "s3-res-msg",
+		Upstream:  config.UpstreamGo,
+		Upstreams: []config.Upstream{config.UpstreamGo},
+		Protocol:  config.ProtocolMessages,
+		RealModel: "s3-res-msg",
+	})
+	defer config.RemoveModel("s3-res-msg")
+	tokAllowBoth, err := pool.CreateToken("res-tok-2", "go", 0, nil, pool.WithMaxRequests(2))
+	if err != nil {
+		t.Fatalf("create tokAllowBoth: %v", err)
+	}
+	reqPreflight := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"s3-res-msg","previous_response_id":"resp_1","input":"hi"}`))
+	reqPreflight.Header.Set("Authorization", "Bearer "+tokAllowBoth.Token)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, reqPreflight)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 preflight failure, got %d: %s", w.Code, w.Body.String())
+	}
+
+	got1, _ := store.GetTokenByID(tok.ID)
+	got2, _ := store.GetTokenByID(tokAllowBoth.ID)
+	if got1.RequestsUsed != 0 || got2.RequestsUsed != 0 {
+		t.Fatalf("pre-upstream failures leaked request slots: tok1=%d tok2=%d", got1.RequestsUsed, got2.RequestsUsed)
+	}
+
+	// Now 2 valid calls succeed, 3rd hits request_limit_exceeded.
+	for i := 0; i < 2; i++ {
+		reqOK := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"s3-reserve-model","messages":[{"role":"user","content":"hi"}]}`))
+		reqOK.Header.Set("Authorization", "Bearer "+tok.Token)
+		w = httptest.NewRecorder()
+		r.ServeHTTP(w, reqOK)
+		if w.Code != http.StatusOK {
+			t.Fatalf("valid call %d failed: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	reqExceeded := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"s3-reserve-model","messages":[{"role":"user","content":"hi"}]}`))
+	reqExceeded.Header.Set("Authorization", "Bearer "+tok.Token)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, reqExceeded)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 request_limit_exceeded on 3rd valid call, got %d", w.Code)
+	}
+}
+
+func TestStage3TrustedProxiesClientIPHandling(t *testing.T) {
+	cfg := config.Get()
+	oldProxies := cfg.TrustedProxies
+	defer func() { cfg.TrustedProxies = oldProxies }()
+
+	// Empty TRUSTED_PROXIES -> X-Forwarded-For ignored.
+	cfg.TrustedProxies = ""
+	rUntrusted := NewRouter(pool.NewPicker())
+	var seenIP string
+	rUntrusted.GET("/test-ip", func(c *gin.Context) {
+		seenIP = c.ClientIP()
+		c.Status(http.StatusOK)
+	})
+	req1 := httptest.NewRequest(http.MethodGet, "/test-ip", nil)
+	req1.RemoteAddr = "203.0.113.10:1234"
+	req1.Header.Set("X-Forwarded-For", "1.2.3.4")
+	rUntrusted.ServeHTTP(httptest.NewRecorder(), req1)
+	if seenIP != "203.0.113.10" {
+		t.Fatalf("expected spoofed XFF ignored when TRUSTED_PROXIES empty, got %q", seenIP)
+	}
+
+	// Trusted proxy CIDR -> honors XFF from proxy peer, ignores direct non-proxy peer.
+	cfg.TrustedProxies = "172.16.0.0/12"
+	rTrusted := NewRouter(pool.NewPicker())
+	rTrusted.GET("/test-ip", func(c *gin.Context) {
+		seenIP = c.ClientIP()
+		c.Status(http.StatusOK)
+	})
+	reqFromProxy := httptest.NewRequest(http.MethodGet, "/test-ip", nil)
+	reqFromProxy.RemoteAddr = "172.17.0.2:4433"
+	reqFromProxy.Header.Set("X-Forwarded-For", "198.51.100.77")
+	rTrusted.ServeHTTP(httptest.NewRecorder(), reqFromProxy)
+	if seenIP != "198.51.100.77" {
+		t.Fatalf("expected XFF honored from trusted proxy peer, got %q", seenIP)
+	}
+
+	reqSpoofDirect := httptest.NewRequest(http.MethodGet, "/test-ip", nil)
+	reqSpoofDirect.RemoteAddr = "203.0.113.99:5555"
+	reqSpoofDirect.Header.Set("X-Forwarded-For", "8.8.8.8")
+	rTrusted.ServeHTTP(httptest.NewRecorder(), reqSpoofDirect)
+	if seenIP != "203.0.113.99" {
+		t.Fatalf("expected XFF ignored from untrusted direct peer, got %q", seenIP)
 	}
 }
 

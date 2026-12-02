@@ -90,10 +90,8 @@ func AllTokens() ([]store.Token, error) {
 type TokenOptions struct {
 	MaxRequests        int
 	Description        string
-	AllowedModels      []string
-	AllowPaygFallback  bool
-	DailyCostLimitNano *int64
-	GroupMultiplierBP  *int64
+	AllowedModels     []string
+	GroupMultiplierBP *int64
 }
 
 // TokenOption is a functional option for CreateToken.
@@ -113,24 +111,10 @@ func WithDescription(desc string) TokenOption {
 	}
 }
 
-// WithPaygFallback enables or disables automatic fallback from go subscription to zen PAYG.
-func WithPaygFallback(allow bool) TokenOption {
-	return func(o *TokenOptions) {
-		o.AllowPaygFallback = allow
-	}
-}
-
 // WithAllowedModels restricts the token to a specific allowlist of model IDs.
 func WithAllowedModels(models []string) TokenOption {
 	return func(o *TokenOptions) {
 		o.AllowedModels = append([]string(nil), models...)
-	}
-}
-
-// WithDailyCostLimitNano sets a UTC daily budget cap in nanodollars.
-func WithDailyCostLimitNano(nano int64) TokenOption {
-	return func(o *TokenOptions) {
-		o.DailyCostLimitNano = &nano
 	}
 }
 
@@ -150,16 +134,14 @@ func CreateToken(name, allowedChannelsCSV string, rateLimitRPM int, expiresAt *t
 		}
 	}
 	tok, raw, err := store.CreateToken(store.CreateTokenInput{
-		Name:               name,
-		Description:        cfgOpts.Description,
-		AllowedChannels:    allowedChannels,
-		AllowedModels:      cfgOpts.AllowedModels,
-		AllowPaygFallback:  cfgOpts.AllowPaygFallback,
-		DailyCostLimitNano: cfgOpts.DailyCostLimitNano,
-		RateLimitRPM:       rateLimitRPM,
-		MaxRequests:        cfgOpts.MaxRequests,
-		GroupMultiplierBP:  cfgOpts.GroupMultiplierBP,
-		ExpiresAt:          expiresAt,
+		Name:              name,
+		Description:       cfgOpts.Description,
+		AllowedChannels:   allowedChannels,
+		AllowedModels:     cfgOpts.AllowedModels,
+		RateLimitRPM:      rateLimitRPM,
+		MaxRequests:       cfgOpts.MaxRequests,
+		GroupMultiplierBP: cfgOpts.GroupMultiplierBP,
+		ExpiresAt:         expiresAt,
 	})
 	if err != nil {
 		return nil, err

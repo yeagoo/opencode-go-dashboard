@@ -134,6 +134,8 @@ func RequestLimitMiddleware() gin.HandlerFunc {
 			})
 			return
 		}
+		c.Set(ctxRequestReservedKey, true)
+		defer releaseReservedRequest(c)
 		c.Next()
 	}
 }

@@ -214,7 +214,7 @@ func proxyRequest(c *gin.Context, p *pool.Picker, inbound config.Protocol, upstr
 			break
 		}
 
-		// --------------- Go/Zen upstream ---------------
+		// --------------- Go upstream ---------------
 		result := proxyGoUpstream(c, p, pol, routeCopy, inbound, head, originalBody, start, upstreamPath, currentUpstream, ui, upstreamsToTry, upstreamGroup)
 		if c.Writer.Written() || result.Terminal || result.Handled {
 			return
@@ -322,6 +322,7 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, 
 		// Create a fresh timeout context per key attempt so a timeout
 		// on one key does not poison the context for subsequent keys.
 		ctx, cancel := upstreamRequestContext(c.Request.Context(), head.Stream)
+		ctx, writeTracker := withOutboundWriteTrace(ctx)
 
 		req, err := http.NewRequestWithContext(ctx, c.Request.Method, target, bytes.NewReader(upstreamBody))
 		if err != nil {
@@ -338,10 +339,11 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, 
 		injectUpstreamAuth(req.Header, key.Value)
 
 		upstreamClient := upstream.NewClientForProxy(key.ProxyURL)
+		markUpstreamDispatched(c)
 		resp, err := upstreamClient.Do(req)
 		if err != nil {
 			cancel()
-			cls := classifyUpstreamDoError(c.Request.Context(), err)
+			cls := classifyUpstreamDoError(c.Request.Context(), err, writeTracker.WroteAny())
 			if cls.MarkKeyFail {
 				markKeyFailure(p, key, cls.Status, nil)
 			}

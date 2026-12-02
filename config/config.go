@@ -24,18 +24,17 @@ type Config struct {
 	DBPath          string
 	UpstreamTimeout int // seconds, 0 = no gateway deadline
 
-	// OpenCode Inference / Go / Zen / Ollama base URLs (without trailing slash).
-	InferenceBaseURL string
-	GoBaseURL        string
-	ZenBaseURL       string
-	OllamaBaseURL    string
+	// OpenCode Go / Ollama base URLs (without trailing slash).
+	GoBaseURL     string
+	OllamaBaseURL string
 
 	ModelMappings    string
 	ModelMappingFile string
 	GroupMultipliers string
 	PassthroughMode  string
 
-	// SSRF & outbound transport policy
+	// SSRF, trusted proxies & outbound transport policy
+	TrustedProxies            string
 	AllowedUpstreamHosts      string
 	AllowPrivateUpstreamHosts string
 	AllowInsecureUpstreamHTTP bool
@@ -81,14 +80,13 @@ func Load() *Config {
 		TokenPepper:               envStr("TOKEN_PEPPER", ""),
 		DBPath:                    envStr("DB_PATH", "./data/opencode-sw.db"),
 		UpstreamTimeout:           envInt("UPSTREAM_TIMEOUT", 0),
-		InferenceBaseURL:          strings.TrimRight(envStr("INFERENCE_BASE_URL", "https://opencode.ai/inference"), "/"),
 		GoBaseURL:                 goURL,
-		ZenBaseURL:                strings.TrimRight(envStr("ZEN_BASE_URL", "https://opencode.ai/inference"), "/"),
 		OllamaBaseURL:             strings.TrimRight(envStr("OLLAMA_BASE_URL", "https://ollama.com"), "/"),
 		ModelMappings:             envStr("MODEL_MAPPINGS", ""),
 		ModelMappingFile:          envStr("MODEL_MAPPING_FILE", ""),
 		GroupMultipliers:          envStr("GROUP_MULTIPLIERS", ""),
 		PassthroughMode:           envStr("PASSTHROUGH_MODE", "disabled"),
+		TrustedProxies:            envStr("TRUSTED_PROXIES", ""),
 		AllowedUpstreamHosts:      envStr("ALLOWED_UPSTREAM_HOSTS", ""),
 		AllowPrivateUpstreamHosts: envStr("ALLOW_PRIVATE_UPSTREAM_HOSTS", ""),
 		AllowInsecureUpstreamHTTP: envBool("ALLOW_INSECURE_UPSTREAM_HTTP", false),
@@ -162,7 +160,7 @@ func (c *Config) NetguardPolicy() netguard.Policy {
 		"ollama.com",
 		"*.ollama.com",
 	}
-	for _, raw := range []string{c.InferenceBaseURL, c.GoBaseURL, c.ZenBaseURL, c.OllamaBaseURL} {
+	for _, raw := range []string{c.GoBaseURL, c.OllamaBaseURL} {
 		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Hostname() != "" {
 			allowed = appendIfMissing(allowed, strings.ToLower(u.Hostname()))
 		}
@@ -176,6 +174,14 @@ func (c *Config) NetguardPolicy() netguard.Policy {
 		AllowInsecureHTTP:      c.AllowInsecureUpstreamHTTP,
 		AllowPrivateProxyHosts: c.AllowPrivateProxyHosts,
 	}
+}
+
+// TrustedProxyList returns configured trusted reverse-proxy IPs/CIDRs (empty means trust none).
+func (c *Config) TrustedProxyList() []string {
+	if c == nil {
+		return nil
+	}
+	return splitCSV(c.TrustedProxies)
 }
 
 // DSN returns a modernc.org/sqlite compatible file DSN with WAL, NORMAL sync, busy timeout, and FK enabled.

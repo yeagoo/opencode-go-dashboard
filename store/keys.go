@@ -96,10 +96,10 @@ func NormalizeChannel(ch string) (string, error) {
 		c = "go"
 	}
 	switch c {
-	case "go", "zen", "ollama":
+	case "go", "ollama":
 		return c, nil
 	default:
-		return "", fmt.Errorf("unsupported channel %q (must be go, zen, or ollama)", ch)
+		return "", fmt.Errorf("unsupported channel %q (must be go or ollama)", ch)
 	}
 }
 

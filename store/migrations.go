@@ -24,7 +24,7 @@ var schemaMigrations = []migration{
 			);`,
 			`CREATE TABLE IF NOT EXISTS keys (
 				id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-				channel             TEXT NOT NULL CHECK (channel IN ('go', 'zen', 'ollama')),
+				channel             TEXT NOT NULL CHECK (channel IN ('go', 'ollama')),
 				key_group           TEXT NOT NULL DEFAULT '',
 				quota_scope         TEXT NOT NULL DEFAULT '',
 				value_ciphertext    TEXT NOT NULL,
@@ -179,6 +179,15 @@ var schemaMigrations = []migration{
 				model_count  INTEGER NOT NULL DEFAULT 0,
 				etag         TEXT NOT NULL DEFAULT ''
 			);`,
+		},
+	},
+	{
+		version: 2,
+		name:    "remove_zen_channel",
+		stmts: []string{
+			`DELETE FROM keys WHERE channel = 'zen';`,
+			`DELETE FROM sync_state WHERE source = 'opencode_zen';`,
+			`DELETE FROM model_routes WHERE primary_channel = 'zen' AND channels_json = '["zen"]' AND is_customized = 0;`,
 		},
 	},
 }

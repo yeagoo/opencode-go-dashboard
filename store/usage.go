@@ -122,7 +122,11 @@ var (
 	usageCh       chan usageQueueMsg
 	usageStopCh   chan struct{}
 	usageDoneCh   chan struct{}
-	droppedLogs   atomic.Int64
+	droppedLogs                atomic.Int64
+	persistFailures            atomic.Int64
+	consecutivePersistFailures atomic.Int64
+	lastPersistErr             atomic.Value // string
+	insertUsageBatchFn         = insertUsageBatch
 )
 
 func startUsageWorker(queueSize int) {
@@ -130,6 +134,10 @@ func startUsageWorker(queueSize int) {
 	if queueSize <= 0 {
 		queueSize = 4096
 	}
+	droppedLogs.Store(0)
+	persistFailures.Store(0)
+	consecutivePersistFailures.Store(0)
+	lastPersistErr.Store("")
 	usageWorkerMu.Lock()
 	ch := make(chan usageQueueMsg, queueSize)
 	stopCh := make(chan struct{})
@@ -159,9 +167,25 @@ func stopUsageWorker() {
 	}
 }
 
-// DroppedUsageLogs returns the cumulative count of async usage log events dropped due to queue overflow.
+// DroppedUsageLogs returns the cumulative count of dropped or permanently failed usage log events.
 func DroppedUsageLogs() int64 {
 	return droppedLogs.Load()
+}
+
+// UsagePersistFailures returns the cumulative count of usage log items whose SQLite persistence failed after retries.
+func UsagePersistFailures() int64 {
+	return persistFailures.Load()
+}
+
+// ConsecutiveUsagePersistFailures returns how many recent persist operations failed without a subsequent success.
+func ConsecutiveUsagePersistFailures() int64 {
+	return consecutivePersistFailures.Load()
+}
+
+// LastUsagePersistError returns the most recent usage batch persistence error, if any.
+func LastUsagePersistError() string {
+	v, _ := lastPersistErr.Load().(string)
+	return v
 }
 
 // QueuedUsageLogs returns the number of buffered usage log events waiting to be flushed.
@@ -175,28 +199,44 @@ func QueuedUsageLogs() int {
 	return len(ch)
 }
 
+func isCriticalUsageRecord(entry UsageLog) bool {
+	if entry.OutcomeStatus == OutcomeUnknown {
+		return true
+	}
+	if entry.ActualCostNano != nil && *entry.ActualCostNano > 0 {
+		return true
+	}
+	if entry.AllowanceCostNano != nil && *entry.AllowanceCostNano > 0 {
+		return true
+	}
+	if entry.ListCostNano != nil && *entry.ListCostNano > 0 {
+		return true
+	}
+	return false
+}
+
 // RecordUsageAsync enqueues a usage log + attempt history without blocking request completion.
-// Also updates live daily token spend counters synchronously in memory.
+// Critical billing/unknown-outcome records fall back to synchronous durable writes when the queue is full.
 func RecordUsageAsync(entry UsageLog, attempts []RequestAttempt) {
 	entry = normalizeUsageLog(entry)
-	if entry.TokenID > 0 && entry.ActualCostNano != nil && *entry.ActualCostNano > 0 {
-		AddTokenDailySpendNano(entry.TokenID, entry.CreatedAt, *entry.ActualCostNano)
-	}
 
 	usageWorkerMu.Lock()
 	ch := usageCh
 	usageWorkerMu.Unlock()
 
+	msg := usageQueueMsg{entry: entry, attempts: attempts}
 	if ch == nil {
-		if err := insertUsageBatch([]usageQueueMsg{{entry: entry, attempts: attempts}}); err != nil {
-			droppedLogs.Add(1)
-		}
+		flushUsageBatch([]usageQueueMsg{msg})
 		return
 	}
 
 	select {
-	case ch <- usageQueueMsg{entry: entry, attempts: attempts}:
+	case ch <- msg:
 	default:
+		if isCriticalUsageRecord(entry) {
+			flushUsageBatch([]usageQueueMsg{msg})
+			return
+		}
 		n := droppedLogs.Add(1)
 		if n == 1 || n%100 == 0 {
 			log.Printf("warn: usage log queue full, dropped_total=%d", n)
@@ -207,10 +247,7 @@ func RecordUsageAsync(entry UsageLog, attempts []RequestAttempt) {
 // RecordUsageSync inserts a single usage log + attempts synchronously in a transaction.
 func RecordUsageSync(entry UsageLog, attempts []RequestAttempt) error {
 	entry = normalizeUsageLog(entry)
-	if entry.TokenID > 0 && entry.ActualCostNano != nil && *entry.ActualCostNano > 0 {
-		AddTokenDailySpendNano(entry.TokenID, entry.CreatedAt, *entry.ActualCostNano)
-	}
-	return insertUsageBatch([]usageQueueMsg{{entry: entry, attempts: attempts}})
+	return insertWithRetries([]usageQueueMsg{{entry: entry, attempts: attempts}}, 3)
 }
 
 // FlushUsageLogs waits until all currently queued async usage log events are persisted.
@@ -233,6 +270,55 @@ func FlushUsageLogs(ctx context.Context) {
 	}
 }
 
+func insertWithRetries(items []usageQueueMsg, maxAttempts int) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err = insertUsageBatchFn(items); err == nil {
+			consecutivePersistFailures.Store(0)
+			return nil
+		}
+		if attempt+1 < maxAttempts {
+			time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+		}
+	}
+	return err
+}
+
+func flushUsageBatch(items []usageQueueMsg) {
+	if len(items) == 0 {
+		return
+	}
+	err := insertWithRetries(items, 3)
+	if err == nil {
+		return
+	}
+	if len(items) > 1 {
+		// Isolate poisoned records by retrying item-by-item so healthy rows survive.
+		for _, item := range items {
+			itemErr := insertWithRetries([]usageQueueMsg{item}, 2)
+			if itemErr != nil {
+				persistFailures.Add(1)
+				consecutivePersistFailures.Add(1)
+				droppedLogs.Add(1)
+				lastPersistErr.Store(itemErr.Error())
+				log.Printf("warn: insert usage record (%s) failed after retries: %v", item.entry.RequestID, itemErr)
+			}
+		}
+		return
+	}
+	persistFailures.Add(1)
+	consecutivePersistFailures.Add(1)
+	droppedLogs.Add(1)
+	lastPersistErr.Store(err.Error())
+	log.Printf("warn: insert usage record (%s) failed after retries: %v", items[0].entry.RequestID, err)
+}
+
 func runUsageFlusher(ch <-chan usageQueueMsg, stopCh <-chan struct{}, doneCh chan<- struct{}) {
 	defer close(doneCh)
 	const maxBatch = 64
@@ -242,9 +328,7 @@ func runUsageFlusher(ch <-chan usageQueueMsg, stopCh <-chan struct{}, doneCh cha
 	var batch []usageQueueMsg
 	flush := func(waiters ...chan struct{}) {
 		if len(batch) > 0 {
-			if err := insertUsageBatch(batch); err != nil {
-				log.Printf("warn: insert usage batch (%d rows) failed: %v", len(batch), err)
-			}
+			flushUsageBatch(batch)
 			batch = batch[:0]
 		}
 		for _, w := range waiters {
@@ -466,41 +550,14 @@ func PruneUsageLogs(ctx context.Context) (int64, error) {
 	return totalDeleted, nil
 }
 
-func loadDailySpendForDayFromDB(dayUTC string) (map[string]int64, error) {
-	start, err := time.Parse("2006-01-02", dayUTC)
-	if err != nil {
-		return nil, err
-	}
-	end := start.Add(24 * time.Hour)
-	rows, err := getReadDB().Query(`
-		SELECT token_id, coalesce(sum(actual_cost_nano), 0)
-		FROM usage_logs
-		WHERE token_id > 0 AND created_at >= ? AND created_at < ?
-		GROUP BY token_id`, start, end)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make(map[string]int64)
-	for rows.Next() {
-		var tid uint
-		var spend int64
-		if err := rows.Scan(&tid, &spend); err != nil {
-			return nil, err
-		}
-		out[fmt.Sprintf("%d:%s", tid, dayUTC)] = spend
-	}
-	return out, rows.Err()
-}
-
-// TokenUsageAggregate captures per-token request and token counters.
+// TokenUsageAggregate captures per-token request, token, and spend counters.
 type TokenUsageAggregate struct {
-	TokenID      uint  `json:"token_id"`
-	Requests     int64 `json:"requests"`
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
-	TotalTokens  int64 `json:"total_tokens"`
+	TokenID        uint  `json:"token_id"`
+	Requests       int64 `json:"requests"`
+	InputTokens    int64 `json:"input_tokens"`
+	OutputTokens   int64 `json:"output_tokens"`
+	TotalTokens    int64 `json:"total_tokens"`
+	ActualCostNano int64 `json:"actual_cost_nano"`
 }
 
 // GetTokenUsageAggregates aggregates usage_logs grouped by token_id.
@@ -515,7 +572,7 @@ func GetTokenUsageAggregates(ctx context.Context, tokenIDs []uint, since *time.T
 		placeholders[i] = "?"
 		args = append(args, id)
 	}
-	query := `SELECT token_id, count(*), coalesce(sum(input_tokens),0), coalesce(sum(output_tokens),0), coalesce(sum(total_tokens),0) FROM usage_logs WHERE token_id IN (` + strings.Join(placeholders, ",") + `)`
+	query := `SELECT token_id, count(*), coalesce(sum(input_tokens),0), coalesce(sum(output_tokens),0), coalesce(sum(total_tokens),0), coalesce(sum(actual_cost_nano),0) FROM usage_logs WHERE token_id IN (` + strings.Join(placeholders, ",") + `)`
 	if since != nil {
 		query += ` AND created_at >= ?`
 		args = append(args, since.UTC())
@@ -529,7 +586,7 @@ func GetTokenUsageAggregates(ctx context.Context, tokenIDs []uint, since *time.T
 	defer rows.Close()
 	for rows.Next() {
 		var r TokenUsageAggregate
-		if err := rows.Scan(&r.TokenID, &r.Requests, &r.InputTokens, &r.OutputTokens, &r.TotalTokens); err != nil {
+		if err := rows.Scan(&r.TokenID, &r.Requests, &r.InputTokens, &r.OutputTokens, &r.TotalTokens, &r.ActualCostNano); err != nil {
 			return nil, err
 		}
 		out[r.TokenID] = r

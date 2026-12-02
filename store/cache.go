@@ -1,8 +1,6 @@
 package store
 
 import (
-	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,7 +9,7 @@ import (
 )
 
 // ConfigSnapshot holds immutable point-in-time configuration loaded from SQLite.
-// Runtime counters (fail_count, cooldown_until, quotas, daily spend) live outside
+// Runtime counters (fail_count, cooldown_until, quotas) live outside
 // this snapshot in runtimeState so reloading config never clobbers live state.
 type ConfigSnapshot struct {
 	TokensByHMAC  map[string]Token
@@ -48,21 +46,19 @@ var (
 
 	runtimeMu         sync.RWMutex
 	keyRuntimeMap     = map[uint]*KeyRuntime{}
-	tokenDailySpend   = map[string]int64{} // "<tokenID>:<YYYY-MM-DD>" -> nanodollars
 	tokenRequestsUsed = map[uint]int{}
 )
 
 // InitCacheAndRuntime hydrates both the immutable config snapshot and live runtime
 // counters from SQLite on process startup.
 func InitCacheAndRuntime() error {
-	snap, krt, reqUsed, spendMap, err := loadSnapshotAndRuntime()
+	snap, krt, reqUsed, err := loadSnapshotAndRuntime()
 	if err != nil {
 		return err
 	}
 	runtimeMu.Lock()
 	keyRuntimeMap = krt
 	tokenRequestsUsed = reqUsed
-	tokenDailySpend = spendMap
 	runtimeMu.Unlock()
 
 	snapshotPtr.Store(snap)
@@ -72,7 +68,7 @@ func InitCacheAndRuntime() error {
 // ReloadSnapshot refreshes immutable config entries (tokens, keys config, routes,
 // mappings) from SQLite without overwriting mutable runtime counters/cooldowns.
 func ReloadSnapshot() error {
-	snap, _, _, _, err := loadSnapshotAndRuntime()
+	snap, _, _, err := loadSnapshotAndRuntime()
 	if err != nil {
 		return err
 	}
@@ -95,28 +91,22 @@ func CurrentSnapshot() *ConfigSnapshot {
 	}
 }
 
-func loadSnapshotAndRuntime() (*ConfigSnapshot, map[uint]*KeyRuntime, map[uint]int, map[string]int64, error) {
+func loadSnapshotAndRuntime() (*ConfigSnapshot, map[uint]*KeyRuntime, map[uint]int, error) {
 	keys, krt, err := loadAllKeysFromDB()
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 	tokens, reqUsed, err := loadAllTokensFromDB()
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 	routes, err := LoadModelRoutes()
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 	mappings, err := LoadModelMappings()
 	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-
-	todayUTC := time.Now().UTC().Format("2006-01-02")
-	spendMap, err := loadDailySpendForDayFromDB(todayUTC)
-	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	snap := &ConfigSnapshot{
@@ -143,7 +133,7 @@ func loadSnapshotAndRuntime() (*ConfigSnapshot, map[uint]*KeyRuntime, map[uint]i
 	for _, m := range mappings {
 		snap.Mappings[m.SourceModel] = m.TargetModel
 	}
-	return snap, krt, reqUsed, spendMap, nil
+	return snap, krt, reqUsed, nil
 }
 
 func overlayKeyRuntime(k Key) Key {
@@ -188,38 +178,6 @@ func updateKeyRuntime(keyID uint, fn func(rt *KeyRuntime)) {
 func deleteKeyRuntime(keyID uint) {
 	runtimeMu.Lock()
 	delete(keyRuntimeMap, keyID)
-	runtimeMu.Unlock()
-}
-
-// TokenDailySpendNano returns today's (UTC) tracked spend in nanodollars for tokenID.
-func TokenDailySpendNano(tokenID uint, now time.Time) int64 {
-	day := now.UTC().Format("2006-01-02")
-	key := fmt.Sprintf("%d:%s", tokenID, day)
-	runtimeMu.RLock()
-	v := tokenDailySpend[key]
-	runtimeMu.RUnlock()
-	return v
-}
-
-// AddTokenDailySpendNano atomically adds spend to the in-memory UTC day counter.
-func AddTokenDailySpendNano(tokenID uint, now time.Time, deltaNano int64) {
-	if tokenID == 0 || deltaNano <= 0 {
-		return
-	}
-	day := now.UTC().Format("2006-01-02")
-	key := fmt.Sprintf("%d:%s", tokenID, day)
-	suffix := ":" + day
-
-	runtimeMu.Lock()
-	tokenDailySpend[key] += deltaNano
-	// Prune stale day keys if map grows across midnight.
-	if len(tokenDailySpend) > 512 {
-		for k := range tokenDailySpend {
-			if !strings.HasSuffix(k, suffix) {
-				delete(tokenDailySpend, k)
-			}
-		}
-	}
 	runtimeMu.Unlock()
 }
 

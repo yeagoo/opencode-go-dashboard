@@ -479,6 +479,7 @@
                   <div class="storage-tile"><span>{{t('ops.logRows')}}</span><strong>{{(opsDbStats().usage_log_rows || 0).toLocaleString()}}</strong></div>
                   <div class="storage-tile"><span>{{t('ops.queuedLogs')}}</span><strong>{{opsDbStats().queued_usage_logs || 0}}</strong></div>
                   <div class="storage-tile"><span>{{t('ops.droppedLogs')}}</span><strong :style="opsDbStats().dropped_usage_logs>0?'color:var(--red)':''">{{opsDbStats().dropped_usage_logs || 0}}</strong></div>
+                  <div class="storage-tile"><span>{{t('ops.persistFailures')}}</span><strong :style="opsDbStats().persist_failure_count>0?'color:var(--red)':''" :title="opsDbStats().last_persist_error||''">{{opsDbStats().persist_failure_count || 0}}</strong></div>
                 </div>
               </div>
 
@@ -584,7 +585,6 @@
                     <select v-model="usageFilters.channel" class="filter-select" @change="applyUsageFilters">
                       <option value="">{{t('usage.channelAll')}}</option>
                       <option value="go">go</option>
-                      <option value="zen">zen</option>
                       <option value="ollama">ollama</option>
                     </select>
                   </div>
@@ -805,13 +805,13 @@
               </div>
             </div>
 
-            <!-- Channel Keys (Go / Zen / Ollama) -->
-            <div v-if="page==='keys' || page==='zen-keys' || page==='ollama-keys'" class="keys-page">
+            <!-- Channel Keys (Go / Ollama) -->
+            <div v-if="page==='keys' || page==='ollama-keys'" class="keys-page">
               <div class="page-hero">
                 <div>
                   <div class="eyebrow">{{t('keys.eyebrow')}}</div>
-                  <h1>{{page==='zen-keys'?t('keys.zenTitle'):(page==='ollama-keys'?t('nav.ollama'):t('keys.title'))}}</h1>
-                  <p>{{page==='zen-keys'?t('keys.zenSubtitle'):(page==='ollama-keys'?t('keys.ollamaSubtitle'):t('keys.subtitle'))}}</p>
+                  <h1>{{page==='ollama-keys'?t('nav.ollama'):t('keys.title')}}</h1>
+                  <p>{{page==='ollama-keys'?t('keys.ollamaSubtitle'):t('keys.subtitle')}}</p>
                 </div>
                 <div class="hero-actions">
                   <button
@@ -951,7 +951,6 @@
                       <th>{{t('tokens.allowedChannels')}}</th>
                       <th>{{t('table.rateLimit')}}</th>
                       <th>{{t('table.requestLimit')}}</th>
-                      <th>{{t('tokens.dailyBudgetCol')}}</th>
                       <th>{{t('tokens.usage')}}</th>
                       <th>{{t('table.expires')}}</th>
                       <th>{{t('table.actions')}}</th>
@@ -983,7 +982,6 @@
                             :key="tk.id+'-ch-'+ch"
                             class="badge badge-accent"
                           >{{ch}}</span>
-                          <span v-if="tk.allow_payg_fallback" class="badge badge-yellow">{{t('tokens.paygBadge')}}</span>
                         </div>
                       </td>
                       <td>{{tk.rate_limit ? tk.rate_limit + ' req/min' : t('tokens.unlimited')}}</td>
@@ -993,7 +991,6 @@
                         </template>
                         <span v-else>{{t('tokens.unlimited')}}</span>
                       </td>
-                      <td style="font-size: 12px; font-family: monospace">{{dailyBudgetLabel(tk)}}</td>
                       <td class="token-cell">
                         <b>{{tokenUsageMain(tk)}}</b>
                         <small>{{tokenUsageTokens(tk)}}</small>
@@ -1114,7 +1111,6 @@
                     <select v-model="modelUpstreamFilter" :aria-label="t('models.filterUpstream')">
                       <option value="all">{{t('models.allUpstreams')}}</option>
                       <option value="go">OpenCode Go</option>
-                      <option value="zen">OpenCode Zen</option>
                       <option value="ollama">Ollama Cloud</option>
                     </select>
                     <select v-model="modelStatusFilter" :aria-label="t('models.filterStatus')">
@@ -1334,7 +1330,6 @@
                     <select v-model="pgForm.channel">
                       <option value="">{{t('playground.channelAuto')}}</option>
                       <option value="go">OpenCode Go</option>
-                      <option value="zen">OpenCode Zen</option>
                       <option value="ollama">Ollama Cloud</option>
                     </select>
                   </div>
@@ -1482,14 +1477,6 @@
                     @change="setModelUpstreamEnabled('go',$event)"
                   />
                   <span><strong>OpenCode Go</strong><small>opencode.ai/go</small></span>
-                </label>
-                <label :class="{'is-selected':newModel.upstreams.includes('zen')}">
-                  <input
-                    type="checkbox"
-                    :checked="newModel.upstreams.includes('zen')"
-                    @change="setModelUpstreamEnabled('zen',$event)"
-                  />
-                  <span><strong>OpenCode Zen</strong><small>opencode.ai/zen</small></span>
                 </label>
                 <label :class="{'is-selected':newModel.upstreams.includes('ollama')}">
                   <input
@@ -1668,23 +1655,15 @@
             <div class="form-group">
               <label>{{t('tokens.allowedChannels')}}</label>
               <div class="btn-group" style="flex-wrap:wrap;gap:10px;padding:6px 0">
-                <label v-for="ch in ['go','zen','ollama']" :key="'tk-ch-'+ch" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+                <label v-for="ch in ['go','ollama']" :key="'tk-ch-'+ch" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
                   <input
                     type="checkbox"
                     :checked="newToken.allowed_channels.includes(ch)"
                     @change="toggleTokenChannel(ch, $event.target.checked)"
                   />
-                  <span>{{ch === 'go' ? 'OpenCode Go' : ch === 'zen' ? 'OpenCode Zen' : 'Ollama Cloud'}}</span>
+                  <span>{{ch === 'go' ? 'OpenCode Go' : 'Ollama Cloud'}}</span>
                 </label>
               </div>
-            </div>
-          </div>
-          <div class="form-row">
-            <div class="form-group">
-              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
-                <input type="checkbox" v-model="newToken.allow_payg_fallback" />
-                <span>{{t('tokens.allowPaygFallback')}}</span>
-              </label>
             </div>
           </div>
           <div class="form-row">
@@ -1708,16 +1687,6 @@
             </div>
           </div>
           <div class="form-row">
-            <div class="form-group">
-              <label>{{t('tokens.dailyBudgetUsd')}}</label>
-              <input
-                v-model="newToken.daily_cost_limit_usd"
-                type="number"
-                min="0"
-                step="0.01"
-                :placeholder="t('tokens.dailyBudgetPlaceholder')"
-              />
-            </div>
             <div class="form-group">
               <label>{{t('tokens.expiresAt')}}</label>
               <input
@@ -1846,7 +1815,7 @@
               <label>{{t('keys.planTier')}}</label>
               <input
                 v-model="newKey.plan_tier"
-                placeholder="go / zen / team"
+                placeholder="go / team"
               />
             </div>
           </div>
@@ -1900,6 +1869,6 @@
       </div>
     </div>
 
-    <script type="module" src="js/app.js?v=20260725a"></script>
+    <script type="module" src="js/app.js?v=20261202b"></script>
   </body>
 </html>

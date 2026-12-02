@@ -35,15 +35,17 @@ var (
 
 // DBStats reports storage health and usage log retention metrics.
 type DBStats struct {
-	Path               string `json:"path"`
-	SchemaVersion      int    `json:"schema_version"`
-	DBSizeBytes        int64  `json:"db_size_bytes"`
-	WALSizeBytes       int64  `json:"wal_size_bytes"`
-	UsageLogRows       int64  `json:"usage_log_rows"`
-	DroppedUsageLogs   int64  `json:"dropped_usage_logs"`
-	QueuedUsageLogs    int    `json:"queued_usage_logs"`
-	RetentionDays      int    `json:"retention_days"`
-	UsageMaxRows       int    `json:"usage_max_rows"`
+	Path                string `json:"path"`
+	SchemaVersion       int    `json:"schema_version"`
+	DBSizeBytes         int64  `json:"db_size_bytes"`
+	WALSizeBytes        int64  `json:"wal_size_bytes"`
+	UsageLogRows        int64  `json:"usage_log_rows"`
+	DroppedUsageLogs    int64  `json:"dropped_usage_logs"`
+	PersistFailureCount int64  `json:"persist_failure_count"`
+	LastPersistError    string `json:"last_persist_error,omitempty"`
+	QueuedUsageLogs     int    `json:"queued_usage_logs"`
+	RetentionDays       int    `json:"retention_days"`
+	UsageMaxRows        int    `json:"usage_max_rows"`
 }
 
 // Init opens the standard SQLite WAL database, initializes security/crypto material
@@ -304,6 +306,9 @@ func CheckReady(ctx context.Context) error {
 	if _, err := w.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS _readyz_probe (x INTEGER);`); err != nil {
 		return fmt.Errorf("sqlite write probe failed: %w", err)
 	}
+	if fails := ConsecutiveUsagePersistFailures(); fails >= 3 {
+		return fmt.Errorf("usage log persistence failing (%d consecutive errors): %s", fails, LastUsagePersistError())
+	}
 	if !mem && path != "" {
 		dir := filepath.Dir(path)
 		if dir == "" {
@@ -330,11 +335,13 @@ func Stats(ctx context.Context) DBStats {
 	dbMu.RUnlock()
 
 	st := DBStats{
-		Path:             path,
-		DroppedUsageLogs: DroppedUsageLogs(),
-		QueuedUsageLogs:  QueuedUsageLogs(),
-		RetentionDays:    cfg.UsageRetentionDays,
-		UsageMaxRows:     cfg.UsageMaxRows,
+		Path:                path,
+		DroppedUsageLogs:    DroppedUsageLogs(),
+		PersistFailureCount: UsagePersistFailures(),
+		LastPersistError:    LastUsagePersistError(),
+		QueuedUsageLogs:     QueuedUsageLogs(),
+		RetentionDays:       cfg.UsageRetentionDays,
+		UsageMaxRows:        cfg.UsageMaxRows,
 	}
 	if r != nil {
 		_ = r.QueryRowContext(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&st.SchemaVersion)

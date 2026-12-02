@@ -147,6 +147,7 @@ func proxyOllamaRequest(c *gin.Context, p *pool.Picker, pol *requestPolicyContex
 		// is called at every exit point via a closure to avoid accumulating
 		// timers across multi-key retries.
 		ctx, cancel := upstreamRequestContext(c.Request.Context(), stream)
+		ctx, writeTracker := withOutboundWriteTrace(ctx)
 
 		// attemptKey runs a single key attempt and returns the result.
 		result := func() attemptResult {
@@ -166,13 +167,14 @@ func proxyOllamaRequest(c *gin.Context, p *pool.Picker, pol *requestPolicyContex
 			injectUpstreamAuth(req.Header, key.Value)
 
 			upstreamClient := upstream.NewClientForProxy(key.ProxyURL)
+			markUpstreamDispatched(c)
 
 			if crossProto {
 				return proxyOllamaCrossProtocolKey(c, p, key, route, inbound, upstreamProto, stream, start,
-					upstreamClient, req, i, attempts)
+					upstreamClient, req, writeTracker, i, attempts)
 			}
 			return proxyOllamaSameProtocolKey(c, p, key, route, inbound, stream, start,
-				upstreamClient, req, i, attempts)
+				upstreamClient, req, writeTracker, i, attempts)
 		}()
 
 		// Check the result of this key attempt.
@@ -198,11 +200,11 @@ func proxyOllamaRequest(c *gin.Context, p *pool.Picker, pol *requestPolicyContex
 func proxyOllamaCrossProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 	route config.ModelRoute, inbound config.Protocol, upstreamProto config.Protocol,
 	stream bool, start time.Time,
-	upstreamClient *http.Client, req *http.Request, i int, attempts []store.Key) attemptResult {
+	upstreamClient *http.Client, req *http.Request, writeTracker *outboundWriteTracker, i int, attempts []store.Key) attemptResult {
 
 	resp, doErr := upstreamClient.Do(req)
 	if doErr != nil {
-		cls := classifyUpstreamDoError(c.Request.Context(), doErr)
+		cls := classifyUpstreamDoError(c.Request.Context(), doErr, writeTracker.WroteAny())
 		if cls.MarkKeyFail {
 			markKeyFailure(p, key, cls.Status, nil)
 		}
@@ -349,11 +351,11 @@ func proxyOllamaCrossProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 // responsible for canceling the context.
 func proxyOllamaSameProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 	route config.ModelRoute, inbound config.Protocol, stream bool, start time.Time,
-	upstreamClient *http.Client, req *http.Request, i int, attempts []store.Key) attemptResult {
+	upstreamClient *http.Client, req *http.Request, writeTracker *outboundWriteTracker, i int, attempts []store.Key) attemptResult {
 
 	resp, doErr := upstreamClient.Do(req)
 	if doErr != nil {
-		cls := classifyUpstreamDoError(c.Request.Context(), doErr)
+		cls := classifyUpstreamDoError(c.Request.Context(), doErr, writeTracker.WroteAny())
 		if cls.MarkKeyFail {
 			markKeyFailure(p, key, cls.Status, nil)
 		}

@@ -315,9 +315,20 @@ func ModelRouteFromRow(r ModelRouteRow) config.ModelRoute {
 	if len(upstreams) == 0 && r.UpstreamsJSON != "" {
 		upstreams = decodeUpstreamSlice(r.UpstreamsJSON)
 	}
+	filteredUpstreams := upstreams[:0]
+	for _, u := range upstreams {
+		if config.IsValidUpstream(u) {
+			filteredUpstreams = append(filteredUpstreams, u)
+		}
+	}
+	upstreams = filteredUpstreams
+
 	primary := config.Upstream(strings.TrimSpace(r.PrimaryChannel))
 	if primary == "" {
 		primary = config.Upstream(strings.TrimSpace(r.Upstream))
+	}
+	if !config.IsValidUpstream(primary) {
+		primary = ""
 	}
 	if primary == "" && len(upstreams) > 0 {
 		primary = upstreams[0]
@@ -329,6 +340,11 @@ func ModelRouteFromRow(r ModelRouteRow) config.ModelRoute {
 	var targets map[config.Upstream]config.UpstreamTarget
 	if raw := strings.TrimSpace(r.TargetsJSON); raw != "" && raw != "{}" {
 		_ = json.Unmarshal([]byte(raw), &targets)
+	}
+	for ch := range targets {
+		if !config.IsValidUpstream(ch) {
+			delete(targets, ch)
+		}
 	}
 
 	proto := config.Protocol(strings.TrimSpace(r.Protocol))

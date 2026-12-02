@@ -1,8 +1,16 @@
 ﻿/**
- * 访问令牌管理页面 - 支持通道白名单、PAYG 兜底控制、UTC 日预算、模型白名单、一次性明文展示与 Connect 配置生成
+ * 访问令牌管理页面 - 支持通道白名单、模型权限过滤、一次性明文展示与 Connect 配置生成
  */
 
 const { ref, reactive } = Vue;
+
+function toLocalDatetimeInput(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 export function useTokens(api, showToast, t, showConfirm) {
   const tokens = ref([]);
@@ -18,8 +26,6 @@ export function useTokens(api, showToast, t, showConfirm) {
     name: "",
     description: "",
     allowed_channels: ["go"],
-    allow_payg_fallback: false,
-    daily_cost_limit_usd: "",
     allowed_models_text: "",
     rate_limit: 0,
     max_requests: 0,
@@ -31,8 +37,6 @@ export function useTokens(api, showToast, t, showConfirm) {
     newToken.name = "";
     newToken.description = "";
     newToken.allowed_channels = ["go"];
-    newToken.allow_payg_fallback = false;
-    newToken.daily_cost_limit_usd = "";
     newToken.allowed_models_text = "";
     newToken.rate_limit = 0;
     newToken.max_requests = 0;
@@ -44,18 +48,14 @@ export function useTokens(api, showToast, t, showConfirm) {
     editingTokenId.value = tk.id;
     newToken.name = tk.name || "";
     newToken.description = tk.description || "";
-    newToken.allowed_channels = Array.isArray(tk.allowed_channels) && tk.allowed_channels.length
-      ? [...tk.allowed_channels]
-      : ["go"];
-    newToken.allow_payg_fallback = Boolean(tk.allow_payg_fallback);
-    newToken.daily_cost_limit_usd =
-      tk.daily_cost_limit_nano !== null && tk.daily_cost_limit_nano !== undefined && Number(tk.daily_cost_limit_nano) > 0
-        ? String(Number(tk.daily_cost_limit_nano) / 1e9)
-        : "";
+    const filteredChannels = Array.isArray(tk.allowed_channels)
+      ? tk.allowed_channels.filter((ch) => ch === "go" || ch === "ollama")
+      : [];
+    newToken.allowed_channels = filteredChannels.length ? filteredChannels : ["go"];
     newToken.allowed_models_text = Array.isArray(tk.allowed_models) ? tk.allowed_models.join(", ") : "";
     newToken.rate_limit = tk.rate_limit || 0;
     newToken.max_requests = tk.max_requests || 0;
-    newToken.expires_at = tk.expires_at ? tk.expires_at.slice(0, 16) : "";
+    newToken.expires_at = toLocalDatetimeInput(tk.expires_at);
     showTokenModal.value = true;
   }
 
@@ -84,7 +84,7 @@ export function useTokens(api, showToast, t, showConfirm) {
     const list = new Set(newToken.allowed_channels);
     if (checked) list.add(ch);
     else list.delete(ch);
-    newToken.allowed_channels = ["go", "zen", "ollama"].filter((item) => list.has(item));
+    newToken.allowed_channels = ["go", "ollama"].filter((item) => list.has(item));
   }
 
   function parseAllowedModels(raw) {
@@ -109,20 +109,18 @@ export function useTokens(api, showToast, t, showConfirm) {
       return;
     }
     try {
-      const limitUSD = parseFloat(String(newToken.daily_cost_limit_usd || "").trim());
-      const limitNano = Number.isFinite(limitUSD) && limitUSD > 0 ? Math.round(limitUSD * 1e9) : null;
       const payload = {
         name: newToken.name,
         description: newToken.description,
         allowed_channels: newToken.allowed_channels.length ? newToken.allowed_channels : ["go"],
-        allow_payg_fallback: Boolean(newToken.allow_payg_fallback),
-        daily_cost_limit_nano: limitNano,
         allowed_models: parseAllowedModels(newToken.allowed_models_text),
         rate_limit: parseInt(newToken.rate_limit) || 0,
         max_requests: parseInt(newToken.max_requests) || 0,
       };
       if (newToken.expires_at) {
         payload.expires_at = new Date(newToken.expires_at).toISOString();
+      } else if (editingTokenId.value) {
+        payload.clear_expires_at = true;
       }
       if (editingTokenId.value) {
         await api("/tokens/" + editingTokenId.value, "PATCH", payload, t);
@@ -250,16 +248,6 @@ export function useTokens(api, showToast, t, showConfirm) {
     return "badge-green";
   }
 
-  function dailyBudgetLabel(tk) {
-    const limitNano = Number(tk.daily_cost_limit_nano || 0);
-    const spentNano = Number(tk.today_spend_nano || 0);
-    const spentStr = "$" + (spentNano / 1e9).toFixed(4);
-    if (limitNano > 0) {
-      return spentStr + " / $" + (limitNano / 1e9).toFixed(2);
-    }
-    return spentNano > 0 ? spentStr + " / " + t("tokens.unlimited") : t("tokens.unlimited");
-  }
-
   function tokenUsageMain(tk) {
     return `${t("tokens.cumulative")} ${formatUsageNumber(tk.total_requests)} ${t("keys.quotaRequests")}`;
   }
@@ -313,7 +301,6 @@ export function useTokens(api, showToast, t, showConfirm) {
     requestUsedLabel,
     requestUsedPercent,
     requestBadgeClass,
-    dailyBudgetLabel,
     tokenUsageMain,
     tokenUsageTokens,
     tokenUsageWindows,

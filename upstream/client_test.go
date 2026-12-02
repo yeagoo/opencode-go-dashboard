@@ -20,10 +20,8 @@ func TestClientBlocksPrivateSSRFByDefault(t *testing.T) {
 	defer srv.Close()
 
 	config.ResetForTest(&config.Config{
-		InferenceBaseURL: "https://opencode.ai/inference",
-		GoBaseURL:        "https://opencode.ai/inference/go",
-		ZenBaseURL:       "https://opencode.ai/inference",
-		OllamaBaseURL:    "https://ollama.com",
+		GoBaseURL:     "https://opencode.ai/inference/go",
+		OllamaBaseURL: "https://ollama.com",
 	})
 	CloseIdleConnections()
 

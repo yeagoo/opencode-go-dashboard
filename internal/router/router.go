@@ -165,7 +165,7 @@ func isIRConvertibleProtocol(p config.Protocol) bool {
 
 func resolveBaseURL(route config.ModelRoute, u config.Upstream, targetProto config.Protocol) string {
 	if specific := route.TargetBaseURL(u, targetProto); specific != "" {
-		// In unit tests or self-hosted deployments overriding GO_BASE_URL / ZEN_BASE_URL
+		// In unit tests or self-hosted deployments overriding GO_BASE_URL
 		// to a local mock server or custom mirror, check if configured channel base URL
 		// overrides the official opencode.ai inference host.
 		return applyChannelBaseOverride(specific, u)
@@ -180,7 +180,7 @@ func applyChannelBaseOverride(advertisedURL string, u config.Upstream) string {
 		return adv
 	}
 	// Keep official opencode.ai URLs intact unless operator explicitly pointed
-	// GO_BASE_URL / ZEN_BASE_URL at a non-opencode.ai server (e.g. proxy or test server).
+	// GO_BASE_URL at a non-opencode.ai server (e.g. proxy or test server).
 	if au, err := url.Parse(adv); err == nil {
 		if cu, err2 := url.Parse(cfgBase); err2 == nil {
 			if !strings.EqualFold(cu.Hostname(), "opencode.ai") && !strings.HasSuffix(strings.ToLower(cu.Hostname()), ".opencode.ai") {

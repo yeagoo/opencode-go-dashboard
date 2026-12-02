@@ -664,7 +664,7 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 				}],
 				"usage": {"prompt_tokens": 5, "completion_tokens": 4}
 			}`))
-		case "/zen/v1beta/models/gemini-2.5-pro:generateContent":
+		case "/go/v1beta/models/gemini-2.5-pro:generateContent":
 			seenGoogKey = r.Header.Get("x-goog-api-key")
 			seenOpenCodeSession = r.Header.Get("x-opencode-session")
 			_, _ = w.Write([]byte(`{
@@ -683,15 +683,11 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 
 	cfg := *config.Get()
 	cfg.GoBaseURL = upstreamSrv.URL + "/go"
-	cfg.ZenBaseURL = upstreamSrv.URL + "/zen"
 	cfg.AllowPrivateUpstreamHosts = "127.0.0.1"
 	config.ResetForTest(&cfg)
 
 	if _, err := store.CreateKey(store.CreateKeyInput{Channel: "go", Value: "go-secret", Weight: 1}); err != nil {
 		t.Fatalf("create go key: %v", err)
-	}
-	if _, err := store.CreateKey(store.CreateKeyInput{Channel: "zen", Value: "zen-secret", Weight: 1}); err != nil {
-		t.Fatalf("create zen key: %v", err)
 	}
 
 	routes := []config.ModelRoute{
@@ -706,11 +702,11 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 		},
 		{
 			ID:        "gemini-2.5-pro",
-			Upstream:  config.UpstreamZen,
-			Upstreams: []config.Upstream{config.UpstreamZen},
+			Upstream:  config.UpstreamGo,
+			Upstreams: []config.Upstream{config.UpstreamGo},
 			Protocol:  config.ProtocolGenerateContent,
 			RealModel: "gemini-2.5-pro",
-			Group:     "zen",
+			Group:     "go",
 			Status:    config.ModelStatusPtr(config.ModelStatusEnabled),
 		},
 	}
@@ -751,7 +747,7 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 		t.Fatalf("unexpected chatOut: %+v", chatOut)
 	}
 
-	gemReq := httptest.NewRequest(http.MethodPost, "/admin/playground/chat", bytes.NewBufferString(`{"model":"gemini-2.5-pro","channel":"zen","protocol":"generate-content","prompt":"hello"}`))
+	gemReq := httptest.NewRequest(http.MethodPost, "/admin/playground/chat", bytes.NewBufferString(`{"model":"gemini-2.5-pro","channel":"go","protocol":"generate-content","prompt":"hello"}`))
 	gemReq.Header.Set("Authorization", "Bearer "+signedAdminToken(t))
 	gemReq.Header.Set("Content-Type", "application/json")
 	gemW := httptest.NewRecorder()
@@ -759,14 +755,42 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 	if gemW.Code != http.StatusOK {
 		t.Fatalf("playground gemini status=%d body=%s", gemW.Code, gemW.Body.String())
 	}
-	if seenGoogKey != "zen-secret" || seenOpenCodeSession != "admin-playground" {
+	if seenGoogKey != "go-secret" || seenOpenCodeSession != "admin-playground" {
 		t.Fatalf("expected gemini headers injected, got key=%q session=%q", seenGoogKey, seenOpenCodeSession)
 	}
 	var gemOut map[string]any
 	if err := json.Unmarshal(gemW.Body.Bytes(), &gemOut); err != nil {
 		t.Fatalf("decode gemOut: %v", err)
 	}
-	if gemOut["channel"] != "zen" || gemOut["upstream_protocol"] != "generate-content" || gemOut["text"] != "gem-ok" {
+	if gemOut["channel"] != "go" || gemOut["upstream_protocol"] != "generate-content" || gemOut["text"] != "gem-ok" {
 		t.Fatalf("unexpected gemOut: %+v", gemOut)
+	}
+}
+
+func TestAdminTokenClearExpiresAt(t *testing.T) {
+	setupAdminTestEnv(t)
+	r := gin.New()
+	MountWithPicker(r.Group("/admin"), pool.NewPicker())
+
+	exp := time.Now().UTC().Add(24 * time.Hour)
+	tk, _, err := store.CreateToken(store.CreateTokenInput{
+		Name:      "exp-tok",
+		ExpiresAt: &exp,
+	})
+	if err != nil || tk.ExpiresAt == nil {
+		t.Fatalf("create token with expiry failed: tk=%+v err=%v", tk, err)
+	}
+
+	req := httptest.NewRequest(http.MethodPatch, "/admin/tokens/"+string(rune('0'+tk.ID)), bytes.NewBufferString(`{"clear_expires_at":true}`))
+	req.Header.Set("Authorization", "Bearer "+signedAdminToken(t))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear_expires_at status=%d body=%s", w.Code, w.Body.String())
+	}
+	got, err := store.GetTokenByID(tk.ID)
+	if err != nil || got.ExpiresAt != nil {
+		t.Fatalf("expected expires_at cleared cleanly, got %+v err=%v", got, err)
 	}
 }

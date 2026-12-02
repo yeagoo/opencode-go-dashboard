@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/yeagoo/opencode-go-dashboard/config"
 	"github.com/yeagoo/opencode-go-dashboard/pool"
 	"github.com/yeagoo/opencode-go-dashboard/store"
 )
@@ -28,6 +30,14 @@ func bodyLimitMiddleware() gin.HandlerFunc {
 // NewRouter builds the public API router: liveness/readiness probes and gateway endpoints.
 func NewRouter(p *pool.Picker) *gin.Engine {
 	r := gin.New()
+	if proxies := config.Get().TrustedProxyList(); len(proxies) > 0 {
+		if err := r.SetTrustedProxies(proxies); err != nil {
+			log.Printf("warn: invalid TRUSTED_PROXIES (%v); trusting no forwarding headers", err)
+			_ = r.SetTrustedProxies(nil)
+		}
+	} else {
+		_ = r.SetTrustedProxies(nil)
+	}
 	r.Use(gin.Recovery())
 	r.Use(requestLogger())
 	r.Use(corsMiddleware())

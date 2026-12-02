@@ -153,7 +153,7 @@ func adminAuth() gin.HandlerFunc {
 }
 
 func poolHealth(c *gin.Context) {
-	channels := []string{"go", "zen", "ollama"}
+	channels := []string{"go", "ollama"}
 	pools := map[string]any{}
 	for _, ch := range channels {
 		pools[ch] = picker.Stats(ch)
@@ -317,7 +317,7 @@ func updateKey(c *gin.Context) {
 	keyGroup := body.KeyGroup
 	if keyGroup == nil && body.Group != nil {
 		g := strings.TrimSpace(*body.Group)
-		if g == "go" || g == "zen" || g == "ollama" {
+		if g == "go" || g == "ollama" {
 			if body.Channel == nil {
 				body.Channel = &g
 			}
@@ -490,7 +490,7 @@ func decorateTokens(ctx context.Context, tokens []store.Token) []tokenDTO {
 		dto := tokenDTO{
 			Token:          tk,
 			AllowedGroups:  store.FormatAllowedChannelsSummary(tk.AllowedChannels),
-			TodaySpendNano: store.TokenDailySpendNano(tk.ID, now),
+			TodaySpendNano: today[tk.ID].ActualCostNano,
 		}
 		if s, ok := total[tk.ID]; ok {
 			dto.TotalRequests = s.Requests
@@ -522,17 +522,15 @@ func listTokens(c *gin.Context) {
 
 func createTokenAdmin(c *gin.Context) {
 	var body struct {
-		Name               string     `json:"name"`
-		Description        string     `json:"description"`
-		AllowedChannels    []string   `json:"allowed_channels"`
-		AllowedGroups      string     `json:"allowed_groups"`
-		AllowedModels      []string   `json:"allowed_models"`
-		AllowPaygFallback  bool       `json:"allow_payg_fallback"`
-		DailyCostLimitNano *int64     `json:"daily_cost_limit_nano"`
-		RateLimit          int        `json:"rate_limit"`
-		MaxRequests        int        `json:"max_requests"`
-		GroupMultiplierBP  *int64     `json:"group_multiplier_bp"`
-		ExpiresAt          *time.Time `json:"expires_at"`
+		Name              string     `json:"name"`
+		Description       string     `json:"description"`
+		AllowedChannels   []string   `json:"allowed_channels"`
+		AllowedGroups     string     `json:"allowed_groups"`
+		AllowedModels     []string   `json:"allowed_models"`
+		RateLimit         int        `json:"rate_limit"`
+		MaxRequests       int        `json:"max_requests"`
+		GroupMultiplierBP *int64     `json:"group_multiplier_bp"`
+		ExpiresAt         *time.Time `json:"expires_at"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil && err.Error() != "EOF" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -556,16 +554,14 @@ func createTokenAdmin(c *gin.Context) {
 	}
 
 	tk, rawPlain, err := store.CreateToken(store.CreateTokenInput{
-		Name:               body.Name,
-		Description:        body.Description,
-		AllowedChannels:    channels,
-		AllowedModels:      body.AllowedModels,
-		AllowPaygFallback:  body.AllowPaygFallback,
-		DailyCostLimitNano: body.DailyCostLimitNano,
-		RateLimitRPM:       body.RateLimit,
-		MaxRequests:        body.MaxRequests,
-		GroupMultiplierBP:  body.GroupMultiplierBP,
-		ExpiresAt:          body.ExpiresAt,
+		Name:              body.Name,
+		Description:       body.Description,
+		AllowedChannels:   channels,
+		AllowedModels:     body.AllowedModels,
+		RateLimitRPM:      body.RateLimit,
+		MaxRequests:       body.MaxRequests,
+		GroupMultiplierBP: body.GroupMultiplierBP,
+		ExpiresAt:         body.ExpiresAt,
 	})
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -573,24 +569,22 @@ func createTokenAdmin(c *gin.Context) {
 	}
 	// Plaintext token is returned STRICTLY once upon creation.
 	c.JSON(http.StatusOK, gin.H{
-		"id":                    tk.ID,
-		"token":                 rawPlain,
-		"token_preview":         tk.TokenPreview,
-		"name":                  tk.Name,
-		"description":           tk.Description,
-		"enabled":               tk.Enabled,
-		"allowed_channels":      tk.AllowedChannels,
-		"allowed_groups":        store.FormatAllowedChannelsSummary(tk.AllowedChannels),
-		"allowed_models":        tk.AllowedModels,
-		"allow_payg_fallback":   tk.AllowPaygFallback,
-		"daily_cost_limit_nano": tk.DailyCostLimitNano,
-		"rate_limit":            tk.RateLimitRPM,
-		"max_requests":          tk.MaxRequests,
-		"requests_used":         tk.RequestsUsed,
-		"group_multiplier_bp":   tk.GroupMultiplierBP,
-		"expires_at":            tk.ExpiresAt,
-		"created_at":            tk.CreatedAt,
-		"updated_at":            tk.UpdatedAt,
+		"id":                  tk.ID,
+		"token":               rawPlain,
+		"token_preview":       tk.TokenPreview,
+		"name":                tk.Name,
+		"description":         tk.Description,
+		"enabled":             tk.Enabled,
+		"allowed_channels":    tk.AllowedChannels,
+		"allowed_groups":      store.FormatAllowedChannelsSummary(tk.AllowedChannels),
+		"allowed_models":      tk.AllowedModels,
+		"rate_limit":          tk.RateLimitRPM,
+		"max_requests":        tk.MaxRequests,
+		"requests_used":       tk.RequestsUsed,
+		"group_multiplier_bp": tk.GroupMultiplierBP,
+		"expires_at":          tk.ExpiresAt,
+		"created_at":          tk.CreatedAt,
+		"updated_at":          tk.UpdatedAt,
 	})
 }
 
@@ -600,20 +594,17 @@ func updateToken(c *gin.Context) {
 		return
 	}
 	var body struct {
-		Name               *string    `json:"name"`
-		Description        *string    `json:"description"`
-		AllowedChannels    *[]string  `json:"allowed_channels"`
-		AllowedModels      *[]string  `json:"allowed_models"`
-		AllowPaygFallback  *bool      `json:"allow_payg_fallback"`
-		DailyCostLimitNano *int64     `json:"daily_cost_limit_nano"`
-		ClearDailyCost     bool       `json:"clear_daily_cost"`
-		RateLimit          *int       `json:"rate_limit"`
-		MaxRequests        *int       `json:"max_requests"`
-		GroupMultiplierBP  *int64     `json:"group_multiplier_bp"`
-		ClearMultiplierBP  bool       `json:"clear_multiplier_bp"`
-		Enabled            *bool      `json:"enabled"`
-		ExpiresAt          *time.Time `json:"expires_at"`
-		ClearExpiresAt     bool       `json:"clear_expires_at"`
+		Name              *string    `json:"name"`
+		Description       *string    `json:"description"`
+		AllowedChannels   *[]string  `json:"allowed_channels"`
+		AllowedModels     *[]string  `json:"allowed_models"`
+		RateLimit         *int       `json:"rate_limit"`
+		MaxRequests       *int       `json:"max_requests"`
+		GroupMultiplierBP *int64     `json:"group_multiplier_bp"`
+		ClearMultiplierBP bool       `json:"clear_multiplier_bp"`
+		Enabled           *bool      `json:"enabled"`
+		ExpiresAt         *time.Time `json:"expires_at"`
+		ClearExpiresAt    bool       `json:"clear_expires_at"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -629,20 +620,17 @@ func updateToken(c *gin.Context) {
 	}
 
 	updated, err := store.UpdateToken(id, store.UpdateTokenInput{
-		Name:               body.Name,
-		Description:        body.Description,
-		Enabled:            body.Enabled,
-		AllowedChannels:    body.AllowedChannels,
-		AllowedModels:      body.AllowedModels,
-		AllowPaygFallback:  body.AllowPaygFallback,
-		DailyCostLimitNano: body.DailyCostLimitNano,
-		ClearDailyCost:     body.ClearDailyCost,
-		RateLimitRPM:       body.RateLimit,
-		MaxRequests:        body.MaxRequests,
-		GroupMultiplierBP:  body.GroupMultiplierBP,
-		ClearMultiplierBP:  body.ClearMultiplierBP,
-		ExpiresAt:          body.ExpiresAt,
-		ClearExpiresAt:     body.ClearExpiresAt,
+		Name:              body.Name,
+		Description:       body.Description,
+		Enabled:           body.Enabled,
+		AllowedChannels:   body.AllowedChannels,
+		AllowedModels:     body.AllowedModels,
+		RateLimitRPM:      body.RateLimit,
+		MaxRequests:       body.MaxRequests,
+		GroupMultiplierBP: body.GroupMultiplierBP,
+		ClearMultiplierBP: body.ClearMultiplierBP,
+		ExpiresAt:         body.ExpiresAt,
+		ClearExpiresAt:    body.ClearExpiresAt,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -745,7 +733,7 @@ func upsertModel(c *gin.Context) {
 		u = *body.Upstream
 	}
 	if !config.IsValidUpstream(u) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unknown upstream %q (valid: go, zen, ollama)", u)})
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unknown upstream %q (valid: go, ollama)", u)})
 		return
 	}
 	if body.Group == "" {
@@ -878,7 +866,7 @@ func updateModel(c *gin.Context) {
 	}
 	if body.Upstream != nil {
 		if !config.IsValidUpstream(*body.Upstream) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unknown upstream %q (valid: go, zen, ollama)", *body.Upstream)})
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unknown upstream %q (valid: go, ollama)", *body.Upstream)})
 			return
 		}
 		route.Upstream = *body.Upstream

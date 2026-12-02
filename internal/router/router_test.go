@@ -70,10 +70,8 @@ func TestBuildEndpointURLNoDoublePrefix(t *testing.T) {
 func TestPlanChannelProtocolMatchingAndRejections(t *testing.T) {
 	defer config.ResetForTest(nil)
 	config.ResetForTest(&config.Config{
-		InferenceBaseURL: "https://opencode.ai/inference",
-		GoBaseURL:        "https://opencode.ai/inference/go",
-		ZenBaseURL:       "https://opencode.ai/inference",
-		OllamaBaseURL:    "https://ollama.com",
+		GoBaseURL:     "https://opencode.ai/inference/go",
+		OllamaBaseURL: "https://ollama.com",
 	})
 
 	geminiRoute := config.ModelRoute{

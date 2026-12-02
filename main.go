@@ -103,9 +103,7 @@ func main() {
 
 	addr := ":" + cfg.Port
 	log.Printf("opencode-go-dashboard listening on %s", addr)
-	log.Printf("  inference base url : %s", cfg.InferenceBaseURL)
 	log.Printf("  go base url        : %s", cfg.GoBaseURL)
-	log.Printf("  zen base url       : %s", cfg.ZenBaseURL)
 	log.Printf("  ollama base url    : %s", cfg.OllamaBaseURL)
 	log.Printf("  models             : %d registered", len(config.AllModels()))
 	log.Printf("  mappings           : %d configured", len(config.AllModelMappings()))

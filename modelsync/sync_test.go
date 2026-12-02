@@ -33,7 +33,7 @@ func setupModelSyncTest(t *testing.T) {
 	})
 }
 
-func TestSyncGoZenOllamaPriorityAndCanonicalConflictGuard(t *testing.T) {
+func TestSyncGoOllamaPriorityAndModelTypeConflictGuard(t *testing.T) {
 	setupModelSyncTest(t)
 
 	goSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -72,63 +72,24 @@ func TestSyncGoZenOllamaPriorityAndCanonicalConflictGuard(t *testing.T) {
 					"api":{"systemone":{"base_url":"https://opencode.ai/inference/go/systemone/v1"}}
 				},
 				{
-					"id":"conflict-id",
-					"canonical_id":"providerA/model-x",
-					"type":"chat",
-					"recommended_api":"chat-completions",
-					"api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1"}}
+					"id":"unsupported-video-gen",
+					"canonical_id":"video/gen-1",
+					"type":"video",
+					"recommended_api":"videos"
 				}
 			]
 		}`))
 	}))
 	defer goSrv.Close()
 
-	zenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"object":"list",
-			"data":[
-				{
-					"id":"deepseek-v4.1-flash",
-					"canonical_id":"deepseek/v4.1-flash",
-					"type":"chat",
-					"recommended_api":"chat-completions",
-					"api":{"chat-completions":{"base_url":"https://opencode.ai/inference/openai/v1"}}
-				},
-				{
-					"id":"zen-only-embedding",
-					"canonical_id":"openai/emb-3",
-					"type":"embedding",
-					"recommended_api":"embeddings",
-					"api":{"embeddings":{"base_url":"https://opencode.ai/inference/openai/v1"}}
-				},
-				{
-					"id":"unsupported-video-gen",
-					"canonical_id":"video/gen-1",
-					"type":"video",
-					"recommended_api":"videos"
-				},
-				{
-					"id":"conflict-id",
-					"canonical_id":"providerB/totally-different",
-					"type":"chat",
-					"recommended_api":"messages",
-					"api":{"messages":{"base_url":"https://opencode.ai/inference/anthropic/v1"}}
-				}
-			]
-		}`))
-	}))
-	defer zenSrv.Close()
-
 	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"models":[{"name":"deepseek-v4.1-flash"},{"name":"qwen3-coder:480b"}]}`))
+		_, _ = w.Write([]byte(`{"models":[{"name":"deepseek-v4.1-flash"},{"name":"qwen3-coder:480b"},{"name":"jev-1.14"}]}`))
 	}))
 	defer ollamaSrv.Close()
 
 	res, err := Sync(context.Background(), Options{
 		GoModelsURL:     goSrv.URL,
-		ZenModelsURL:    zenSrv.URL,
 		OllamaModelsURL: ollamaSrv.URL,
 		Now:             func() time.Time { return time.Unix(100, 0) },
 	})
@@ -142,22 +103,22 @@ func TestSyncGoZenOllamaPriorityAndCanonicalConflictGuard(t *testing.T) {
 		t.Fatal("unsupported video model should not be registered")
 	}
 
-	// Verify priority Go -> Zen -> Ollama and reasoning_field capture:
+	// Verify priority Go -> Ollama and reasoning_field capture:
 	ds, ok := config.LookupModel("deepseek-v4.1-flash")
 	if !ok {
 		t.Fatal("deepseek-v4.1-flash missing")
 	}
-	if len(ds.Upstreams) != 3 || ds.Upstreams[0] != config.UpstreamGo || ds.Upstreams[1] != config.UpstreamZen || ds.Upstreams[2] != config.UpstreamOllama {
+	if len(ds.Upstreams) != 2 || ds.Upstreams[0] != config.UpstreamGo || ds.Upstreams[1] != config.UpstreamOllama {
 		t.Fatalf("unexpected channel priority: %v", ds.Upstreams)
 	}
 	if ds.TargetReasoningField(config.UpstreamGo, config.ProtocolChat) != "reasoning_content" {
 		t.Fatalf("missing reasoning_field from OpenCode compatibility spec")
 	}
 
-	// Verify canonical conflict prevented blind Zen merge onto conflict-id:
-	conf, ok := config.LookupModel("conflict-id")
-	if !ok || len(conf.Upstreams) != 1 || conf.Upstreams[0] != config.UpstreamGo {
-		t.Fatalf("canonical conflict should prevent blind merge: %+v", conf)
+	// Verify model_type conflict prevented merging ollama chat into decision model jev-1.14:
+	jev, ok := config.LookupModel("jev-1.14")
+	if !ok || len(jev.Upstreams) != 1 || jev.Upstreams[0] != config.UpstreamGo {
+		t.Fatalf("model_type conflict should prevent blind ollama merge: %+v", jev)
 	}
 }
 
@@ -168,32 +129,32 @@ func TestSyncPartialSourceFailureDoesNotWipeRoutes(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":[{"id":"m1","type":"chat","recommended_api":"chat-completions","api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1"}}}]}`))
 	}))
 	defer goodGo.Close()
-	goodZen := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":[{"id":"m1","type":"chat","recommended_api":"chat-completions","api":{"chat-completions":{"base_url":"https://opencode.ai/inference/openai/v1"}}},{"id":"zen-m2","type":"chat","recommended_api":"messages","api":{"messages":{"base_url":"https://opencode.ai/inference/anthropic/v1"}}}]}`))
+	goodOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[{"name":"m1"},{"name":"ollama-m2"}]}`))
 	}))
-	defer goodZen.Close()
+	defer goodOllama.Close()
 
-	_, err := Sync(context.Background(), Options{GoModelsURL: goodGo.URL, ZenModelsURL: goodZen.URL})
+	_, err := Sync(context.Background(), Options{GoModelsURL: goodGo.URL, OllamaModelsURL: goodOllama.URL})
 	if err != nil {
 		t.Fatalf("initial sync: %v", err)
 	}
 
-	badZen := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	badOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 	}))
-	defer badZen.Close()
+	defer badOllama.Close()
 
-	res, err := Sync(context.Background(), Options{GoModelsURL: goodGo.URL, ZenModelsURL: badZen.URL})
+	res, err := Sync(context.Background(), Options{GoModelsURL: goodGo.URL, OllamaModelsURL: badOllama.URL})
 	if err != nil {
 		t.Fatalf("partial failure sync should not fail completely: %v", err)
 	}
 	if len(res.Warnings) == 0 {
-		t.Fatal("expected warning when zen failed")
+		t.Fatal("expected warning when ollama failed")
 	}
 	if m1, ok := config.LookupModel("m1"); !ok || len(m1.Upstreams) != 2 {
-		t.Fatalf("expected existing zen channel preserved on m1 during zen failure: ok=%v %+v", ok, m1)
+		t.Fatalf("expected existing ollama channel preserved on m1 during ollama failure: ok=%v %+v", ok, m1)
 	}
-	if m2, ok := config.LookupModel("zen-m2"); !ok || !m2.IsEnabled() {
-		t.Fatalf("expected zen-m2 preserved enabled during zen failure: ok=%v %+v", ok, m2)
+	if m2, ok := config.LookupModel("ollama-m2"); !ok || !m2.IsEnabled() {
+		t.Fatalf("expected ollama-m2 preserved enabled during ollama failure: ok=%v %+v", ok, m2)
 	}
 }

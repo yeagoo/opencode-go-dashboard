@@ -45,9 +45,6 @@ func mustSeedKey(t *testing.T, value, group, label string) *store.Key {
 	case "", "go":
 		ch = "go"
 		kg = ""
-	case "zen":
-		ch = "zen"
-		kg = ""
 	case "ollama":
 		ch = "ollama"
 		kg = ""

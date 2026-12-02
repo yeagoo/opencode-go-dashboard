@@ -37,10 +37,8 @@ func TestNetguardPolicyIntegration(t *testing.T) {
 	defer srv.Close()
 
 	ResetForTest(&Config{
-		InferenceBaseURL: "https://opencode.ai/inference",
-		GoBaseURL:        "https://opencode.ai/inference/go",
-		ZenBaseURL:       "https://opencode.ai/inference",
-		OllamaBaseURL:    "https://ollama.com",
+		GoBaseURL:     "https://opencode.ai/inference/go",
+		OllamaBaseURL: "https://ollama.com",
 	})
 	p := Get().NetguardPolicy()
 	if _, err := p.ValidateUpstreamURL("https://opencode.ai/inference/go/openai/v1/chat/completions"); err != nil {

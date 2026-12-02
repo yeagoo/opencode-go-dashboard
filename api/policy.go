@@ -6,8 +6,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
-	"time"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 	"github.com/yeagoo/opencode-go-dashboard/config"
@@ -17,10 +18,12 @@ import (
 )
 
 const (
-	ctxPolicyKey         = "_gw_policy"
-	ctxAttemptTrackerKey = "_gw_attempt_tracker"
-	ctxSessionOptsKey    = "_gw_session_opts"
-	ctxReasoningFieldKey = "_gw_reasoning_field"
+	ctxPolicyKey             = "_gw_policy"
+	ctxAttemptTrackerKey     = "_gw_attempt_tracker"
+	ctxSessionOptsKey        = "_gw_session_opts"
+	ctxReasoningFieldKey     = "_gw_reasoning_field"
+	ctxRequestReservedKey    = "_gw_request_reserved"
+	ctxUpstreamDispatchedKey = "_gw_upstream_dispatched"
 )
 
 type requestPolicyContext struct {
@@ -72,33 +75,14 @@ func checkModelAccessPolicy(c *gin.Context, pol *requestPolicyContext, route con
 	return false
 }
 
-// checkChannelPolicy checks group access, PAYG fallback guard (go -> zen), and UTC daily cost budget.
+// checkChannelPolicy verifies per-token channel/group permissions.
 // It returns (allowed, skipAsPermissionDenied, policyFailureResult).
-func checkChannelPolicy(pol *requestPolicyContext, ui int, u config.Upstream, group string) (allowed bool, permDenied bool, policyErr *attemptResult) {
+func checkChannelPolicy(pol *requestPolicyContext, _ int, _ config.Upstream, group string) (allowed bool, permDenied bool, policyErr *attemptResult) {
 	if pol == nil || pol.tok == nil {
 		return true, false, nil
 	}
 	if !pool.GroupAllowed(pol.tok, group) {
 		return false, true, nil
-	}
-	if ui > 0 && u == config.UpstreamZen && !pol.tok.AllowPaygFallback {
-		return false, false, &attemptResult{
-			Status:    http.StatusForbidden,
-			Err:       errors.New("PAYG fallback to zen channel is disabled for this token"),
-			ErrorType: "payg_fallback_disabled",
-			Retryable: true,
-		}
-	}
-	if u == config.UpstreamZen && pol.tok.DailyCostLimitNano != nil && *pol.tok.DailyCostLimitNano > 0 {
-		spent := store.TokenDailySpendNano(pol.tok.ID, time.Now().UTC())
-		if spent >= *pol.tok.DailyCostLimitNano {
-			return false, false, &attemptResult{
-				Status:    http.StatusTooManyRequests,
-				Err:       errors.New("daily UTC cost limit exceeded for this token"),
-				ErrorType: "daily_cost_limit_exceeded",
-				Retryable: true,
-			}
-		}
 	}
 	return true, false, nil
 }
@@ -196,8 +180,8 @@ func applyGatewayOutboundHeaders(dst, src http.Header, cfg *config.Config, upstr
 		return
 	}
 
-	// OpenCode Go/Zen Google Gemini endpoints reject requests without x-opencode-session.
-	if proto == config.ProtocolGenerateContent && (upstream == config.UpstreamGo || upstream == config.UpstreamZen) {
+	// OpenCode Go Google Gemini endpoints reject requests without x-opencode-session.
+	if proto == config.ProtocolGenerateContent && upstream == config.UpstreamGo {
 		if strings.TrimSpace(dst.Get("x-opencode-session")) == "" {
 			if strings.TrimSpace(rawSessionID) != "" {
 				dst.Set("x-opencode-session", strings.TrimSpace(rawSessionID))
@@ -206,6 +190,23 @@ func applyGatewayOutboundHeaders(dst, src http.Header, cfg *config.Config, upstr
 			}
 		}
 	}
+}
+
+type outboundWriteTracker struct {
+	wroteAny atomic.Bool
+}
+
+func withOutboundWriteTrace(ctx context.Context) (context.Context, *outboundWriteTracker) {
+	tr := &outboundWriteTracker{}
+	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() { tr.wroteAny.Store(true) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { tr.wroteAny.Store(true) },
+	}
+	return httptrace.WithClientTrace(ctx, trace), tr
+}
+
+func (t *outboundWriteTracker) WroteAny() bool {
+	return t != nil && t.wroteAny.Load()
 }
 
 type doErrorClassification struct {
@@ -226,9 +227,10 @@ func isDialBeforeWriteError(err error) bool {
 	return false
 }
 
-// classifyUpstreamDoError distinguishes client cancellation, post-send timeout/unknown
-// outcomes (which MUST NOT be replayed), and pre-send dial failures.
-func classifyUpstreamDoError(parentCtx context.Context, err error) doErrorClassification {
+// classifyUpstreamDoError distinguishes client cancellation, pre-send dial failures,
+// and ambiguous post-transmission failures (timeouts, EOF, connection reset after bytes
+// were written to the socket, which MUST NOT be replayed).
+func classifyUpstreamDoError(parentCtx context.Context, err error, wrote bool) doErrorClassification {
 	if parentCtx != nil && errors.Is(parentCtx.Err(), context.Canceled) {
 		return doErrorClassification{
 			Status:        statusClientClosedRequest,
@@ -248,13 +250,25 @@ func classifyUpstreamDoError(parentCtx context.Context, err error) doErrorClassi
 		}
 	}
 	var netErr net.Error
-	isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout() && !isDialBeforeWriteError(err))
+	isDialErr := isDialBeforeWriteError(err)
+	isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout() && !isDialErr)
 	if isTimeout {
 		return doErrorClassification{
 			Status:         http.StatusGatewayTimeout,
 			ErrorType:      "upstream_timeout",
 			OutcomeStatus:  store.OutcomeUnknown,
 			Message:        "upstream request timed out (outcome unknown; not replayed)",
+			OutcomeUnknown: true,
+			Terminal:       true,
+			MarkKeyFail:    false,
+		}
+	}
+	if wrote && !isDialErr {
+		return doErrorClassification{
+			Status:         http.StatusBadGateway,
+			ErrorType:      "upstream_outcome_unknown",
+			OutcomeStatus:  store.OutcomeUnknown,
+			Message:        "upstream transport failed after request transmission (outcome unknown; not replayed): " + err.Error(),
 			OutcomeUnknown: true,
 			Terminal:       true,
 			MarkKeyFail:    false,

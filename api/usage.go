@@ -340,9 +340,6 @@ func persistConsolidatedUsage(
 		CreatedAt:          now,
 	}
 	store.RecordUsageAsync(entry, attempts)
-	if tokenID > 0 && channel == string(config.UpstreamZen) && status < 400 && actualNano > 0 {
-		store.AddTokenDailySpendNano(tokenID, now, actualNano)
-	}
 }
 
 // finalizeResponseTiming keeps successful streamed rows useful when an
@@ -538,7 +535,28 @@ func sseLineHasGeneratedToken(proto config.Protocol, payload []byte) bool {
 // intentionally skip DB counter writes to avoid write contention.
 func incrementRequestsUsed(c *gin.Context) {}
 
+func markUpstreamDispatched(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(ctxUpstreamDispatchedKey, true)
+}
+
 func releaseReservedRequest(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	if reservedAny, ok := c.Get(ctxRequestReservedKey); ok {
+		if reserved, _ := reservedAny.(bool); !reserved {
+			return
+		}
+		if c.GetBool(ctxUpstreamDispatchedKey) {
+			return
+		}
+		c.Set(ctxRequestReservedKey, false)
+	} else if c.GetBool(ctxUpstreamDispatchedKey) {
+		return
+	}
 	if tokAny, exists := c.Get("token"); exists {
 		if tok, ok := tokAny.(*store.Token); ok && tok.MaxRequests > 0 {
 			store.ReleaseRequest(tok.ID)

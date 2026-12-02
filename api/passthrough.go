@@ -291,6 +291,7 @@ func executePassthroughKeyAttempt(c *gin.Context, p *pool.Picker, key *store.Key
 	ui int, upstreamsToTry []config.Upstream) attemptResult {
 
 	ctx, cancel := upstreamRequestContext(c.Request.Context(), stream)
+	ctx, writeTracker := withOutboundWriteTrace(ctx)
 	req, err := http.NewRequestWithContext(ctx, c.Request.Method, target, bytes.NewReader(upstreamBody))
 	if err != nil {
 		cancel()
@@ -308,10 +309,11 @@ func executePassthroughKeyAttempt(c *gin.Context, p *pool.Picker, key *store.Key
 		req.Header.Set("x-goog-api-key", key.Value)
 	}
 
+	markUpstreamDispatched(c)
 	resp, err := upstream.NewClientForProxy(key.ProxyURL).Do(req)
 	if err != nil {
 		cancel()
-		cls := classifyUpstreamDoError(c.Request.Context(), err)
+		cls := classifyUpstreamDoError(c.Request.Context(), err, writeTracker.WroteAny())
 		if cls.MarkKeyFail {
 			markKeyFailure(p, key, cls.Status, nil)
 		}
@@ -584,8 +586,7 @@ func writeFailoverResult(c *gin.Context, lastResult attemptResult, attemptedAny 
 		}
 		msg := genericUpstreamMessage(lastResult.Status)
 		switch errType {
-		case "unsupported_protocol", "conversion_error", "unsupported_capability",
-			"payg_fallback_disabled", "daily_cost_limit_exceeded", "session_state_locked":
+		case "unsupported_protocol", "conversion_error", "unsupported_capability", "session_state_locked":
 			msg = lastResult.Err.Error()
 		}
 		if t := getAttemptTracker(c); t != nil {

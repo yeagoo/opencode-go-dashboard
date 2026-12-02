@@ -14,56 +14,49 @@ import (
 // Token represents a downstream client gateway token.
 // Only an irreversible HMAC-SHA256 digest and masked preview are stored in SQLite.
 type Token struct {
-	ID                 uint       `json:"id"`
-	TokenHMAC          string     `json:"-"`
-	TokenPreview       string     `json:"token_preview"`
-	Name               string     `json:"name"`
-	Description        string     `json:"description"`
-	Enabled            bool       `json:"enabled"`
-	AllowedChannels    []string   `json:"allowed_channels"`
-	AllowedModels      []string   `json:"allowed_models"`
-	AllowPaygFallback  bool       `json:"allow_payg_fallback"`
-	DailyCostLimitNano *int64     `json:"daily_cost_limit_nano,omitempty"`
-	RateLimitRPM       int        `json:"rate_limit"` // keep JSON compatibility with admin UI
-	MaxRequests        int        `json:"max_requests"`
-	RequestsUsed       int        `json:"requests_used"`
-	GroupMultiplierBP  *int64     `json:"group_multiplier_bp,omitempty"`
-	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
+	ID                uint       `json:"id"`
+	TokenHMAC         string     `json:"-"`
+	TokenPreview      string     `json:"token_preview"`
+	Name              string     `json:"name"`
+	Description       string     `json:"description"`
+	Enabled           bool       `json:"enabled"`
+	AllowedChannels   []string   `json:"allowed_channels"`
+	AllowedModels     []string   `json:"allowed_models"`
+	RateLimitRPM      int        `json:"rate_limit"` // keep JSON compatibility with admin UI
+	MaxRequests       int        `json:"max_requests"`
+	RequestsUsed      int        `json:"requests_used"`
+	GroupMultiplierBP *int64     `json:"group_multiplier_bp,omitempty"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // CreateTokenInput configures a newly created downstream gateway token.
 type CreateTokenInput struct {
-	RawToken           string // Optional explicit plaintext (used only in tests); random sk- token generated if empty.
-	Name               string
-	Description        string
-	AllowedChannels    []string
-	AllowedModels      []string
-	AllowPaygFallback  bool
-	DailyCostLimitNano *int64
-	RateLimitRPM       int
-	MaxRequests        int
-	GroupMultiplierBP  *int64
-	ExpiresAt          *time.Time
+	RawToken          string // Optional explicit plaintext (used only in tests); random sk- token generated if empty.
+	Name              string
+	Description       string
+	AllowedChannels   []string
+	AllowedModels     []string
+	RateLimitRPM      int
+	MaxRequests       int
+	GroupMultiplierBP *int64
+	ExpiresAt         *time.Time
 }
 
 // UpdateTokenInput configures mutable fields of an existing token.
 type UpdateTokenInput struct {
-	Name               *string
-	Description        *string
-	Enabled            *bool
-	AllowedChannels    *[]string
-	AllowedModels      *[]string
-	AllowPaygFallback  *bool
-	DailyCostLimitNano *int64
-	ClearDailyCost     bool
-	RateLimitRPM       *int
-	MaxRequests        *int
-	GroupMultiplierBP  *int64
-	ClearMultiplierBP  bool
-	ExpiresAt          *time.Time
-	ClearExpiresAt     bool
+	Name              *string
+	Description       *string
+	Enabled           *bool
+	AllowedChannels   *[]string
+	AllowedModels     *[]string
+	RateLimitRPM      *int
+	MaxRequests       *int
+	GroupMultiplierBP *int64
+	ClearMultiplierBP bool
+	ExpiresAt         *time.Time
+	ClearExpiresAt    bool
 }
 
 // GenerateRawToken creates a new random sk- client gateway token.
@@ -99,9 +92,6 @@ func CreateToken(in CreateTokenInput) (*Token, string, error) {
 	if in.MaxRequests < 0 {
 		in.MaxRequests = 0
 	}
-	if in.DailyCostLimitNano != nil && *in.DailyCostLimitNano < 0 {
-		return nil, "", errors.New("daily_cost_limit_nano cannot be negative")
-	}
 	if in.GroupMultiplierBP != nil && *in.GroupMultiplierBP <= 0 {
 		return nil, "", errors.New("group_multiplier_bp must be positive")
 	}
@@ -110,13 +100,13 @@ func CreateToken(in CreateTokenInput) (*Token, string, error) {
 	res, err := getWriteDB().Exec(`
 		INSERT INTO tokens (
 			token_hmac, token_preview, name, description, enabled,
-			allowed_channels_json, allowed_models_json, allow_payg_fallback,
-			daily_cost_limit_nano, rate_limit_rpm, max_requests, requests_used,
+			allowed_channels_json, allowed_models_json,
+			rate_limit_rpm, max_requests, requests_used,
 			group_multiplier_bp, expires_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
 		mac, preview, strings.TrimSpace(in.Name), strings.TrimSpace(in.Description),
-		mustMarshalStrings(channels), mustMarshalStrings(models), boolToInt(in.AllowPaygFallback),
-		nullableInt64(in.DailyCostLimitNano), in.RateLimitRPM, in.MaxRequests,
+		mustMarshalStrings(channels), mustMarshalStrings(models),
+		in.RateLimitRPM, in.MaxRequests,
 		nullableInt64(in.GroupMultiplierBP), nullableTime(in.ExpiresAt), now, now,
 	)
 	if err != nil {
@@ -165,8 +155,8 @@ func GetTokenByID(id uint) (*Token, error) {
 	}
 	row := getReadDB().QueryRow(`
 		SELECT id, token_hmac, token_preview, name, description, enabled,
-		       allowed_channels_json, allowed_models_json, allow_payg_fallback,
-		       daily_cost_limit_nano, rate_limit_rpm, max_requests, requests_used,
+		       allowed_channels_json, allowed_models_json,
+		       rate_limit_rpm, max_requests, requests_used,
 		       group_multiplier_bp, expires_at, created_at, updated_at
 		FROM tokens WHERE id = ?`, id)
 	tk, err := scanTokenRow(row)
@@ -226,20 +216,6 @@ func UpdateToken(id uint, in UpdateTokenInput) (*Token, error) {
 	if in.AllowedModels != nil {
 		models = normalizeStringList(*in.AllowedModels)
 	}
-	payg := cur.AllowPaygFallback
-	if in.AllowPaygFallback != nil {
-		payg = *in.AllowPaygFallback
-	}
-	dailyLimit := cur.DailyCostLimitNano
-	if in.ClearDailyCost {
-		dailyLimit = nil
-	} else if in.DailyCostLimitNano != nil {
-		if *in.DailyCostLimitNano < 0 {
-			return nil, errors.New("daily_cost_limit_nano cannot be negative")
-		}
-		v := *in.DailyCostLimitNano
-		dailyLimit = &v
-	}
 	rpm := cur.RateLimitRPM
 	if in.RateLimitRPM != nil {
 		rpm = *in.RateLimitRPM
@@ -276,13 +252,13 @@ func UpdateToken(id uint, in UpdateTokenInput) (*Token, error) {
 	_, err = getWriteDB().Exec(`
 		UPDATE tokens SET
 			name = ?, description = ?, enabled = ?,
-			allowed_channels_json = ?, allowed_models_json = ?, allow_payg_fallback = ?,
-			daily_cost_limit_nano = ?, rate_limit_rpm = ?, max_requests = ?,
+			allowed_channels_json = ?, allowed_models_json = ?,
+			rate_limit_rpm = ?, max_requests = ?,
 			group_multiplier_bp = ?, expires_at = ?, updated_at = ?
 		WHERE id = ?`,
 		name, desc, boolToInt(enabled),
-		mustMarshalStrings(channels), mustMarshalStrings(models), boolToInt(payg),
-		nullableInt64(dailyLimit), rpm, maxReq,
+		mustMarshalStrings(channels), mustMarshalStrings(models),
+		rpm, maxReq,
 		nullableInt64(multBP), nullableTime(exp), now, id,
 	)
 	if err != nil {
@@ -423,8 +399,8 @@ func CountTokens() (total, enabled int64) {
 func loadAllTokensFromDB() ([]Token, map[uint]int, error) {
 	rows, err := getReadDB().Query(`
 		SELECT id, token_hmac, token_preview, name, description, enabled,
-		       allowed_channels_json, allowed_models_json, allow_payg_fallback,
-		       daily_cost_limit_nano, rate_limit_rpm, max_requests, requests_used,
+		       allowed_channels_json, allowed_models_json,
+		       rate_limit_rpm, max_requests, requests_used,
 		       group_multiplier_bp, expires_at, created_at, updated_at
 		FROM tokens ORDER BY id DESC`)
 	if err != nil {
@@ -447,29 +423,25 @@ func loadAllTokensFromDB() ([]Token, map[uint]int, error) {
 
 func scanTokenRow(s rowScanner) (Token, error) {
 	var (
-		tk            Token
-		enabledInt    int
-		channelsJSON  string
-		modelsJSON    string
-		paygInt       int
-		dailyLimit    sql.NullInt64
-		multBP        sql.NullInt64
-		expiresAt     sql.NullTime
+		tk           Token
+		enabledInt   int
+		channelsJSON string
+		modelsJSON   string
+		multBP       sql.NullInt64
+		expiresAt    sql.NullTime
 	)
 	err := s.Scan(
 		&tk.ID, &tk.TokenHMAC, &tk.TokenPreview, &tk.Name, &tk.Description, &enabledInt,
-		&channelsJSON, &modelsJSON, &paygInt,
-		&dailyLimit, &tk.RateLimitRPM, &tk.MaxRequests, &tk.RequestsUsed,
+		&channelsJSON, &modelsJSON,
+		&tk.RateLimitRPM, &tk.MaxRequests, &tk.RequestsUsed,
 		&multBP, &expiresAt, &tk.CreatedAt, &tk.UpdatedAt,
 	)
 	if err != nil {
 		return Token{}, err
 	}
 	tk.Enabled = enabledInt != 0
-	tk.AllowPaygFallback = paygInt != 0
 	tk.AllowedChannels = decodeStringSlice(channelsJSON)
 	tk.AllowedModels = decodeStringSlice(modelsJSON)
-	tk.DailyCostLimitNano = nullInt64Ptr(dailyLimit)
 	tk.GroupMultiplierBP = nullInt64Ptr(multBP)
 	tk.ExpiresAt = nullTimePtr(expiresAt)
 	return tk, nil

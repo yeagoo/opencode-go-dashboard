@@ -53,8 +53,11 @@ func TestStoreWALEncryptionTokensConcurrencyAndRetention(t *testing.T) {
 	if kGo.Value != secret {
 		t.Fatalf("expected decrypted Value in memory")
 	}
-	if _, err := CreateKey(CreateKeyInput{Channel: "zen", QuotaScope: "ws-1", Value: secret, Label: "zen-1"}); err != nil {
+	if _, err := CreateKey(CreateKeyInput{Channel: "ollama", QuotaScope: "ws-1", Value: secret, Label: "ollama-1"}); err != nil {
 		t.Fatalf("expected same secret allowed across channels: %v", err)
+	}
+	if _, err := CreateKey(CreateKeyInput{Channel: "zen", Value: secret}); err == nil {
+		t.Fatalf("expected removed zen channel rejected")
 	}
 	if _, err := CreateKey(CreateKeyInput{Channel: "go", Value: secret}); err == nil {
 		t.Fatalf("expected duplicate secret rejected within same channel")
@@ -144,8 +147,12 @@ func TestStoreWALEncryptionTokensConcurrencyAndRetention(t *testing.T) {
 	}
 	FlushUsageLogs(context.Background())
 
-	if gotSpend := TokenDailySpendNano(tok.ID, time.Now().UTC()); gotSpend != 8*cost {
-		t.Fatalf("daily spend = %d, want %d", gotSpend, 8*cost)
+	aggs, err := GetTokenUsageAggregates(context.Background(), []uint{tok.ID}, nil)
+	if err != nil {
+		t.Fatalf("GetTokenUsageAggregates failed: %v", err)
+	}
+	if gotSpend := aggs[tok.ID].ActualCostNano; gotSpend != 8*cost {
+		t.Fatalf("aggregate spend = %d, want %d", gotSpend, 8*cost)
 	}
 	if deleted, err := PruneUsageLogs(context.Background()); err != nil || deleted != 3 {
 		t.Fatalf("PruneUsageLogs deleted=%d err=%v, want deleted=3", deleted, err)
@@ -183,3 +190,98 @@ func TestArchiveLegacyUnversionedDB(t *testing.T) {
 }
 
 func ptrStr(s string) *string { return &s }
+
+func TestDurableCriticalUsagePersistenceAndRetry(t *testing.T) {
+	config.ResetForTest(&config.Config{
+		UsageRetentionDays: 30,
+		UsageMaxRows:       1000,
+		UsageLogQueueSize:  8,
+	})
+	defer config.ResetForTest(nil)
+	if err := InitForTest(""); err != nil {
+		t.Fatalf("InitForTest failed: %v", err)
+	}
+	defer func() { _ = Close() }()
+
+	// 1. Simulate full queue by swapping usageCh with a full 1-slot channel without flusher draining it.
+	usageWorkerMu.Lock()
+	origCh := usageCh
+	fullCh := make(chan usageQueueMsg, 1)
+	fullCh <- usageQueueMsg{}
+	usageCh = fullCh
+	usageWorkerMu.Unlock()
+	defer func() {
+		usageWorkerMu.Lock()
+		usageCh = origCh
+		usageWorkerMu.Unlock()
+	}()
+
+	// Non-critical log drops when queue full.
+	RecordUsageAsync(UsageLog{RequestID: "non-crit-drop", FinalChannel: "go", Model: "m1", StatusCode: 200, OutcomeStatus: OutcomeSuccess}, nil)
+	if DroppedUsageLogs() != 1 {
+		t.Fatalf("expected non-critical queue overflow to increment droppedLogs=1, got %d", DroppedUsageLogs())
+	}
+
+	// Critical unknown-outcome / billable record MUST persist synchronously instead of dropping!
+	cost := int64(420_000)
+	RecordUsageAsync(UsageLog{
+		RequestID:      "crit-unknown-1",
+		FinalChannel:   "go",
+		Model:          "m1",
+		StatusCode:     504,
+		OutcomeStatus:  OutcomeUnknown,
+		ActualCostNano: &cost,
+	}, nil)
+	if DroppedUsageLogs() != 1 {
+		t.Fatalf("critical record must NOT drop on full queue (dropped=%d)", DroppedUsageLogs())
+	}
+	var gotStatus string
+	if err := getReadDB().QueryRow(`SELECT outcome_status FROM usage_logs WHERE request_id = 'crit-unknown-1'`).Scan(&gotStatus); err != nil || gotStatus != OutcomeUnknown {
+		t.Fatalf("expected critical record persisted synchronously, status=%q err=%v", gotStatus, err)
+	}
+
+	// 2. Restore original flusher channel and test batch retry recovery + poisoned-row isolation.
+	usageWorkerMu.Lock()
+	usageCh = origCh
+	usageWorkerMu.Unlock()
+
+	var attempts atomic.Int32
+	origFn := insertUsageBatchFn
+	insertUsageBatchFn = func(items []usageQueueMsg) error {
+		n := attempts.Add(1)
+		if n < 3 {
+			return fmt.Errorf("transient sqlite busy #%d", n)
+		}
+		return origFn(items)
+	}
+	defer func() { insertUsageBatchFn = origFn }()
+
+	flushUsageBatch([]usageQueueMsg{{entry: normalizeUsageLog(UsageLog{
+		RequestID:      "retry-ok-1",
+		FinalChannel:   "go",
+		Model:          "m1",
+		StatusCode:     200,
+		OutcomeStatus:  OutcomeSuccess,
+		ActualCostNano: &cost,
+	})}})
+	if attempts.Load() != 3 || UsagePersistFailures() != 0 {
+		t.Fatalf("expected transient batch recovery on 3rd attempt cleanly, attempts=%d fails=%d", attempts.Load(), UsagePersistFailures())
+	}
+
+	// 3. Consecutive permanent failures trigger CheckReady failure.
+	insertUsageBatchFn = func(items []usageQueueMsg) error {
+		return fmt.Errorf("disk full")
+	}
+	for i := 0; i < 3; i++ {
+		flushUsageBatch([]usageQueueMsg{{entry: normalizeUsageLog(UsageLog{
+			RequestID:     fmt.Sprintf("perm-fail-%d", i),
+			FinalChannel:  "go",
+			Model:         "m1",
+			StatusCode:    500,
+			OutcomeStatus: OutcomeError,
+		})}})
+	}
+	if err := CheckReady(context.Background()); err == nil {
+		t.Fatalf("expected CheckReady to fail after >=3 consecutive persist failures")
+	}
+}

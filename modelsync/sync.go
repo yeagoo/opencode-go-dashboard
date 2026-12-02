@@ -26,19 +26,17 @@ var (
 
 // Options overrides upstream endpoints for tests or manual triggers.
 type Options struct {
-	GoModelsURL       string
-	ZenModelsURL      string
-	OllamaModelsURL   string
-	OpenCodeModelsURL string // legacy test alias -> GoModelsURL
+	GoModelsURL         string
+	OllamaModelsURL     string
+	OpenCodeModelsURL   string // legacy test alias -> GoModelsURL
 	OpenRouterModelsURL string // legacy unused option retained for signature compat
-	Now               func() time.Time
+	Now                 func() time.Time
 }
 
 // Result summarizes one catalog sync or rebuild run.
 type Result struct {
 	OpenCodeCount   int      `json:"opencode_count"`
 	GoCount         int      `json:"go_count"`
-	ZenCount        int      `json:"zen_count"`
 	OllamaCount     int      `json:"ollama_count"`
 	MatchedCount    int      `json:"matched_count"`
 	CreatedCount    int      `json:"created_count"`
@@ -75,7 +73,7 @@ func StartBackground(ctx context.Context, interval time.Duration, opts Options, 
 	}()
 }
 
-// Sync incrementally synchronizes OpenCode Go, OpenCode Zen, and Ollama catalogs
+// Sync incrementally synchronizes OpenCode Go and Ollama catalogs
 // while preserving admin customizations and surviving partial source failures.
 func Sync(ctx context.Context, opts Options) (Result, error) {
 	return runSync(ctx, opts, false)
@@ -98,14 +96,12 @@ func runSync(ctx context.Context, opts Options, replaceAll bool) (Result, error)
 	}
 	now := nowFn().UTC()
 
-	goURL, zenURL, ollamaURL := resolveCatalogURLs(opts)
+	goURL, ollamaURL := resolveCatalogURLs(opts)
 
 	var (
 		goModels     []openCodeCatalogModel
-		zenModels    []openCodeCatalogModel
 		ollamaModels []ollamaTagModel
 		goOK         bool
-		zenOK        bool
 		ollamaOK     bool
 		res          Result
 	)
@@ -123,19 +119,6 @@ func runSync(ctx context.Context, opts Options, replaceAll bool) (Result, error)
 		}
 	}
 
-	if zenURL != "" {
-		var err error
-		zenModels, err = fetchOpenCodeCatalog(ctx, zenURL)
-		if err != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("opencode zen sync failed: %v", err))
-			_ = store.SaveSyncState(store.SyncStateRow{Source: "opencode_zen", LastSyncAt: &now, LastStatus: "error", LastError: err.Error()})
-		} else {
-			zenOK = true
-			res.ZenCount = len(zenModels)
-			_ = store.SaveSyncState(store.SyncStateRow{Source: "opencode_zen", LastSyncAt: &now, LastStatus: "ok", ModelCount: len(zenModels)})
-		}
-	}
-
 	if ollamaURL != "" {
 		var err error
 		ollamaModels, err = fetchOllamaCatalog(ctx, ollamaURL)
@@ -149,12 +132,12 @@ func runSync(ctx context.Context, opts Options, replaceAll bool) (Result, error)
 		}
 	}
 
-	if !goOK && !zenOK && !ollamaOK {
+	if !goOK && !ollamaOK {
 		return res, fmt.Errorf("all configured model catalog sources failed: %s", strings.Join(res.Warnings, "; "))
 	}
-	res.OpenCodeCount = res.GoCount + res.ZenCount
+	res.OpenCodeCount = res.GoCount
 
-	mergedByID, skipped, mergeWarnings := mergeCatalogSources(goModels, zenModels, ollamaModels, &res)
+	mergedByID, skipped, mergeWarnings := mergeCatalogSources(goModels, ollamaModels, &res)
 	res.SkippedCount = skipped
 	res.Warnings = append(res.Warnings, mergeWarnings...)
 
@@ -192,7 +175,7 @@ func runSync(ctx context.Context, opts Options, replaceAll bool) (Result, error)
 		existingRow, existed := existingByID[id]
 
 		// If existing route had channels whose sync failed in this run, retain their targets/upstreams.
-		mergedAgg := retainFailedSourceChannels(agg, existingRow, existed, goOK, zenOK, ollamaOK)
+		mergedAgg := retainFailedSourceChannels(agg, existingRow, existed, goOK, ollamaOK)
 		route := buildRouteFromAggregated(mergedAgg, existingRow, existed, true, &now)
 		nextRow := store.NewModelRouteRow(route)
 		if existed {
@@ -219,7 +202,7 @@ func runSync(ctx context.Context, opts Options, replaceAll bool) (Result, error)
 		route := store.ModelRouteFromRow(existingRow)
 		surviving := make([]config.Upstream, 0, len(route.Upstreams))
 		for _, u := range route.Upstreams {
-			if upstreamFetchFailed(u, goOK, zenOK, ollamaOK) {
+			if upstreamFetchFailed(u, goOK, ollamaOK) {
 				surviving = append(surviving, u)
 			}
 		}
@@ -258,28 +241,24 @@ func runSync(ctx context.Context, opts Options, replaceAll bool) (Result, error)
 	return res, nil
 }
 
-func resolveCatalogURLs(opts Options) (goURL, zenURL, ollamaURL string) {
+func resolveCatalogURLs(opts Options) (goURL, ollamaURL string) {
 	cfg := config.Get()
-	customSupplied := opts.GoModelsURL != "" || opts.OpenCodeModelsURL != "" || opts.ZenModelsURL != "" || opts.OllamaModelsURL != ""
+	customSupplied := opts.GoModelsURL != "" || opts.OpenCodeModelsURL != "" || opts.OllamaModelsURL != ""
 	if !customSupplied {
 		if cfg.GoBaseURL != "" {
 			goURL = strings.TrimRight(cfg.GoBaseURL, "/") + "/v1/models"
 		}
-		if cfg.ZenBaseURL != "" {
-			zenURL = strings.TrimRight(cfg.ZenBaseURL, "/") + "/v1/models"
-		}
 		if cfg.OllamaBaseURL != "" {
 			ollamaURL = strings.TrimRight(cfg.OllamaBaseURL, "/") + "/api/tags"
 		}
-		return goURL, zenURL, ollamaURL
+		return goURL, ollamaURL
 	}
 	goURL = strings.TrimSpace(opts.GoModelsURL)
 	if goURL == "" {
 		goURL = strings.TrimSpace(opts.OpenCodeModelsURL)
 	}
-	zenURL = strings.TrimSpace(opts.ZenModelsURL)
 	ollamaURL = strings.TrimSpace(opts.OllamaModelsURL)
-	return goURL, zenURL, ollamaURL
+	return goURL, ollamaURL
 }
 
 func refreshRuntimeRoutes(rows []store.ModelRouteRow) {
@@ -423,7 +402,7 @@ type aggregatedModel struct {
 	Targets         map[config.Upstream]config.UpstreamTarget
 }
 
-func mergeCatalogSources(goModels, zenModels []openCodeCatalogModel, ollamaModels []ollamaTagModel, res *Result) (map[string]*aggregatedModel, int, []string) {
+func mergeCatalogSources(goModels []openCodeCatalogModel, ollamaModels []ollamaTagModel, res *Result) (map[string]*aggregatedModel, int, []string) {
 	out := make(map[string]*aggregatedModel)
 	var warnings []string
 	skipped := 0
@@ -500,9 +479,8 @@ func mergeCatalogSources(goModels, zenModels []openCodeCatalogModel, ollamaModel
 		}
 	}
 
-	// Canonical priority order: Go -> Zen -> Ollama.
+	// Canonical priority order: Go -> Ollama.
 	addOpenCode(config.UpstreamGo, goModels)
-	addOpenCode(config.UpstreamZen, zenModels)
 
 	for _, om := range ollamaModels {
 		id := strings.TrimSpace(om.Name)
@@ -613,7 +591,7 @@ func buildOpenCodeTarget(ch config.Upstream, m openCodeCatalogModel) (config.Ups
 	}, true
 }
 
-func retainFailedSourceChannels(agg *aggregatedModel, existingRow store.ModelRouteRow, existed, goOK, zenOK, ollamaOK bool) *aggregatedModel {
+func retainFailedSourceChannels(agg *aggregatedModel, existingRow store.ModelRouteRow, existed, goOK, ollamaOK bool) *aggregatedModel {
 	if !existed {
 		return agg
 	}
@@ -628,7 +606,7 @@ func retainFailedSourceChannels(agg *aggregatedModel, existingRow store.ModelRou
 		if containsUpstream(cp.Channels, u) {
 			continue
 		}
-		if upstreamFetchFailed(u, goOK, zenOK, ollamaOK) {
+		if upstreamFetchFailed(u, goOK, ollamaOK) {
 			cp.Channels = append(cp.Channels, u)
 			if tgt, ok := existingRoute.Targets[u]; ok {
 				cp.Targets[u] = tgt
@@ -729,8 +707,7 @@ func buildRouteFromAggregated(agg *aggregatedModel, existingRow store.ModelRoute
 func orderChannelsByPriority(in []config.Upstream) []config.Upstream {
 	order := map[config.Upstream]int{
 		config.UpstreamGo:     0,
-		config.UpstreamZen:    1,
-		config.UpstreamOllama: 2,
+		config.UpstreamOllama: 1,
 	}
 	seen := map[config.Upstream]bool{}
 	var out []config.Upstream
@@ -837,12 +814,10 @@ func modelRouteContentChanged(old, new store.ModelRouteRow) bool {
 		old.CustomizedFieldsJSON != new.CustomizedFieldsJSON
 }
 
-func upstreamFetchFailed(u config.Upstream, goOK, zenOK, ollamaOK bool) bool {
+func upstreamFetchFailed(u config.Upstream, goOK, ollamaOK bool) bool {
 	switch u {
 	case config.UpstreamGo:
 		return !goOK
-	case config.UpstreamZen:
-		return !zenOK
 	case config.UpstreamOllama:
 		return !ollamaOK
 	default:
