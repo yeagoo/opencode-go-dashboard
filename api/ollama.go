@@ -3,18 +3,18 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/xb0or/opencode-GO/config"
-	"github.com/xb0or/opencode-GO/internal/router"
-	"github.com/xb0or/opencode-GO/pool"
-	"github.com/xb0or/opencode-GO/protocol"
-	"github.com/xb0or/opencode-GO/store"
-	"github.com/xb0or/opencode-GO/upstream"
+	"github.com/yeagoo/opencode-go-dashboard/config"
+	"github.com/yeagoo/opencode-go-dashboard/internal/router"
+	"github.com/yeagoo/opencode-go-dashboard/pool"
+	"github.com/yeagoo/opencode-go-dashboard/protocol"
+	"github.com/yeagoo/opencode-go-dashboard/store"
+	"github.com/yeagoo/opencode-go-dashboard/upstream"
 )
 
 // proxyOllamaRequest handles an Ollama Cloud-routed request after the model has
@@ -42,18 +42,38 @@ import (
 // IMPORTANT: This function does NOT write to the client directly. It returns
 // an attemptResult that the outer loop uses to decide what to do. The outer
 // loop is the sole writer of client responses.
-func proxyOllamaRequest(c *gin.Context, p *pool.Picker, route config.ModelRoute,
+func proxyOllamaRequest(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, route config.ModelRoute,
 	inbound config.Protocol, upstreamBody []byte, head requestHead, start time.Time,
 	resolvedGroup string) attemptResult {
 
-	// G1: Use the group pre-resolved by the outer failover loop. Do NOT
-	// re-resolve via route.TargetGroup — that would use a different priority
-	// chain and could select a different group than the one used for token
-	// permission and usage logging.
-	_ = resolvedGroup // used below in PickAttempts
+	// G1: Use the group pre-resolved by the outer failover loop.
+	_ = resolvedGroup
 
-	// Determine the upstream protocol — respects TargetProtocol override.
-	upstreamProto := route.TargetProtocol(config.UpstreamOllama)
+	// Plan exact endpoint and verify protocol compatibility on Ollama.
+	plan := router.PlanChannel(route, config.UpstreamOllama, inbound, "")
+	if !plan.Supported {
+		return attemptResult{
+			Status:    http.StatusUnprocessableEntity,
+			Err:       errors.New(plan.RejectReason),
+			ErrorType: "unsupported_protocol",
+			Retryable: true,
+		}
+	}
+	upstreamProto := plan.TargetProtocol
+	if ce := protocol.PreflightCheck(route, config.UpstreamOllama, inbound, upstreamProto, upstreamBody); ce != nil {
+		return attemptResult{
+			Status:    ce.HTTPStatus,
+			Err:       ce,
+			ErrorType: ce.Code,
+			Retryable: true,
+		}
+	}
+
+	if inbound == config.ProtocolChat {
+		c.Set(ctxReasoningFieldKey, route.TargetReasoningField(config.UpstreamOllama, config.ProtocolChat))
+	} else {
+		c.Set(ctxReasoningFieldKey, "")
+	}
 
 	// Rewrite model to the real upstream model id (e.g. gpt-oss:120b).
 	realModel := route.TargetRealModel(config.UpstreamOllama)
@@ -61,13 +81,20 @@ func proxyOllamaRequest(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 	if ok {
 		upstreamBody = rewritten
 	}
+	if realModel == "" {
+		realModel = route.ID
+	}
 
 	// Cross-protocol: when the inbound protocol differs from the upstream
 	// protocol, convert the request body before forwarding.
 	crossProto := head.HasModel && inbound != upstreamProto
 
 	if crossProto {
-		converted, convErr := protocol.ConvertRequest(inbound, upstreamProto, upstreamBody)
+		converted, convErr := protocol.ConvertRequestWithOptions(inbound, upstreamProto, upstreamBody, protocol.ConvertOptions{
+			ModelRoute:     route,
+			Upstream:       config.UpstreamOllama,
+			ReasoningField: route.TargetReasoningField(config.UpstreamOllama, upstreamProto),
+		})
 		if convErr != nil {
 			return attemptResult{
 				Status:    http.StatusBadRequest,
@@ -92,23 +119,29 @@ func proxyOllamaRequest(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 		upstreamBody = rewritten
 	}
 
-	// Pick key from the Ollama pool using the pre-resolved group (G1).
-	attempts, err := p.PickAttempts(resolvedGroup)
-	if err != nil {
+	attempts, pickErrRes := pickChannelAttempts(c, p, pol, route, resolvedGroup)
+	if pickErrRes != nil {
+		return *pickErrRes
+	}
+
+	target := plan.TargetURL
+	if _, valErr := upstream.ValidateUpstreamURL(target); valErr != nil {
 		return attemptResult{
-			Status:    http.StatusServiceUnavailable,
-			Err:       fmt.Errorf("no available upstream key for group %s: %w", resolvedGroup, err),
-			Retryable: true,
+			Status:    http.StatusBadGateway,
+			Err:       valErr,
+			Retryable: false,
 		}
 	}
 
-	baseURL := config.BaseURLFor(config.UpstreamOllama)
-	// Use the correct endpoint path for the target protocol.
-	target := baseURL + upstreamPathFor(upstreamProto)
-
+	rawSess := ""
+	if pol != nil {
+		rawSess = pol.rawSessionID
+	}
+	tracker := getAttemptTracker(c)
 	for i := range attempts {
 		key := &attempts[i]
 		p.MarkUsed(key.ID)
+		tracker.beginAttempt(upstreamProto, realModel)
 
 		// Create a fresh timeout context per key attempt. The cancel func
 		// is called at every exit point via a closure to avoid accumulating
@@ -116,9 +149,6 @@ func proxyOllamaRequest(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 		ctx, cancel := upstreamRequestContext(c.Request.Context(), stream)
 
 		// attemptKey runs a single key attempt and returns the result.
-		// cancel() is deferred here so it always runs when this lambda
-		// returns — covering all code paths without scattering cancel()
-		// calls across dozens of branches.
 		result := func() attemptResult {
 			defer cancel()
 
@@ -131,7 +161,7 @@ func proxyOllamaRequest(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 					Retryable: false,
 				}
 			}
-			copyForwardHeaders(req.Header, c.Request.Header)
+			applyGatewayOutboundHeaders(req.Header, c.Request.Header, config.Get(), config.UpstreamOllama, upstreamProto, rawSess)
 			setContentLength(req, len(upstreamBody))
 			injectUpstreamAuth(req.Header, key.Value)
 
@@ -172,29 +202,29 @@ func proxyOllamaCrossProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 
 	resp, doErr := upstreamClient.Do(req)
 	if doErr != nil {
-		if status, _, message, ok := classifyProxyContextError(doErr); ok {
-			markAndLog(c, p, key, route, inbound, status, start, stream, nil, message)
-			if status == statusClientClosedRequest {
-				return attemptResult{Terminal: true}
-			}
-			if i+1 < len(attempts) {
-				return attemptResult{Retryable: true}
-			}
+		cls := classifyUpstreamDoError(c.Request.Context(), doErr)
+		if cls.MarkKeyFail {
+			markKeyFailure(p, key, cls.Status, nil)
+		}
+		markAndLogWithOutcome(c, p, key, route, inbound, cls.Status, cls.OutcomeStatus, cls.ErrorType, start, stream, nil, cls.Message)
+		if cls.Terminal && cls.Status == statusClientClosedRequest {
+			return attemptResult{Terminal: true}
+		}
+		if cls.OutcomeUnknown {
 			return attemptResult{
-				Status:    status,
+				Status:    cls.Status,
 				Err:       doErr,
-				Retryable: true,
+				ErrorType: cls.ErrorType,
+				Retryable: false,
 			}
 		}
-		markKeyFailure(p, key, http.StatusBadGateway, nil)
 		if i+1 < len(attempts) {
 			return attemptResult{Retryable: true}
 		}
-		lastErrMsg := "failed to reach upstream: " + doErr.Error()
-		markAndLog(c, p, key, route, inbound, http.StatusBadGateway, start, stream, nil, lastErrMsg)
 		return attemptResult{
-			Status:    http.StatusBadGateway,
+			Status:    cls.Status,
 			Err:       doErr,
+			ErrorType: cls.ErrorType,
 			Retryable: true,
 		}
 	}
@@ -203,15 +233,13 @@ func proxyOllamaCrossProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 	// here because the for loop would accumulate deferred calls until
 	// the function returns, leaking connections on multi-key retries.
 	if shouldRetryWithNextKey(resp.StatusCode) && i+1 < len(attempts) {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
-		_ = resp.Body.Close()
+		errBody, _ := readUpstreamErrorBody(resp, maxErrorBodyRead)
 		markKeyFailure(p, key, resp.StatusCode, errBody)
 		return attemptResult{Retryable: true}
 	}
 
 	if shouldMarkUpstreamFailure(resp.StatusCode) {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
-		_ = resp.Body.Close()
+		errBody, _ := readUpstreamErrorBody(resp, maxErrorBodyRead)
 		markKeyFailure(p, key, resp.StatusCode, errBody)
 		markAndLog(c, p, key, route, inbound, resp.StatusCode, start, stream, nil, summarizeUpstreamError(resp.StatusCode, errBody))
 		return attemptResult{
@@ -224,8 +252,7 @@ func proxyOllamaCrossProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 	// P0-4 + P1-3: ALL remaining HTTP >= 400 must NOT enter the streaming
 	// path. 408 is upstream-retryable (next upstream), other 4xx are not.
 	if resp.StatusCode >= 400 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
-		_ = resp.Body.Close()
+		errBody, _ := readUpstreamErrorBody(resp, maxErrorBodyRead)
 		markAndLog(c, p, key, route, inbound, resp.StatusCode, start, stream, nil, summarizeUpstreamError(resp.StatusCode, errBody))
 		retryable := resp.StatusCode == http.StatusRequestTimeout
 		return attemptResult{
@@ -267,8 +294,7 @@ func proxyOllamaCrossProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 			Retryable: true,
 		}
 	}
-	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxNonStreamBodyRead))
-	_ = resp.Body.Close()
+	responseBody, readErr := ReadUpstreamBody(resp, maxNonStreamBodyRead)
 	if readErr != nil {
 		if isClientContextError(readErr) {
 			markAndLog(c, p, key, route, inbound, statusClientClosedRequest, start, stream, nil,
@@ -327,29 +353,29 @@ func proxyOllamaSameProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 
 	resp, doErr := upstreamClient.Do(req)
 	if doErr != nil {
-		if status, _, message, ok := classifyProxyContextError(doErr); ok {
-			markAndLog(c, p, key, route, inbound, status, start, stream, nil, message)
-			if status == statusClientClosedRequest {
-				return attemptResult{Terminal: true}
-			}
-			if i+1 < len(attempts) {
-				return attemptResult{Retryable: true}
-			}
+		cls := classifyUpstreamDoError(c.Request.Context(), doErr)
+		if cls.MarkKeyFail {
+			markKeyFailure(p, key, cls.Status, nil)
+		}
+		markAndLogWithOutcome(c, p, key, route, inbound, cls.Status, cls.OutcomeStatus, cls.ErrorType, start, stream, nil, cls.Message)
+		if cls.Terminal && cls.Status == statusClientClosedRequest {
+			return attemptResult{Terminal: true}
+		}
+		if cls.OutcomeUnknown {
 			return attemptResult{
-				Status:    status,
+				Status:    cls.Status,
 				Err:       doErr,
-				Retryable: true,
+				ErrorType: cls.ErrorType,
+				Retryable: false,
 			}
 		}
-		markKeyFailure(p, key, http.StatusBadGateway, nil)
 		if i+1 < len(attempts) {
 			return attemptResult{Retryable: true}
 		}
-		lastErrMsg := "failed to reach upstream: " + doErr.Error()
-		markAndLog(c, p, key, route, inbound, http.StatusBadGateway, start, stream, nil, lastErrMsg)
 		return attemptResult{
-			Status:    http.StatusBadGateway,
+			Status:    cls.Status,
 			Err:       doErr,
+			ErrorType: cls.ErrorType,
 			Retryable: true,
 		}
 	}
@@ -358,15 +384,13 @@ func proxyOllamaSameProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 	// here because the for loop would accumulate deferred calls until
 	// the function returns, leaking connections on multi-key retries.
 	if shouldRetryWithNextKey(resp.StatusCode) && i+1 < len(attempts) {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
-		_ = resp.Body.Close()
+		errBody, _ := readUpstreamErrorBody(resp, maxErrorBodyRead)
 		markKeyFailure(p, key, resp.StatusCode, errBody)
 		return attemptResult{Retryable: true}
 	}
 
 	if shouldMarkUpstreamFailure(resp.StatusCode) {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
-		_ = resp.Body.Close()
+		errBody, _ := readUpstreamErrorBody(resp, maxErrorBodyRead)
 		markKeyFailure(p, key, resp.StatusCode, errBody)
 		markAndLog(c, p, key, route, inbound, resp.StatusCode, start, stream, nil, summarizeUpstreamError(resp.StatusCode, errBody))
 		return attemptResult{

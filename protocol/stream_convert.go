@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -70,6 +71,19 @@ func StreamConvertIncremental(
 	flush func(),
 	onFirstEvent func() error,
 ) (*IRResponse, error) {
+	return StreamConvertIncrementalWithOptions(upProto, dstProto, firstEvent, rest, dst, flush, onFirstEvent, ConvertOptions{})
+}
+
+// StreamConvertIncrementalWithOptions behaves like StreamConvertIncremental with target encoding hints.
+func StreamConvertIncrementalWithOptions(
+	upProto, dstProto string,
+	firstEvent []byte,
+	rest io.Reader,
+	dst io.Writer,
+	flush func(),
+	onFirstEvent func() error,
+	opts ConvertOptions,
+) (*IRResponse, error) {
 	// Combine pre-read first event with the rest of the body.
 	combined := io.MultiReader(bytes.NewReader(firstEvent), rest)
 
@@ -83,7 +97,7 @@ func StreamConvertIncremental(
 	}
 
 	// Create the target emitter.
-	emitter, err := newTargetEmitter(dstProto, writer, flush)
+	emitter, err := newTargetEmitterWithOptions(dstProto, writer, flush, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -446,9 +460,15 @@ type targetEmitter interface {
 }
 
 func newTargetEmitter(proto string, w io.Writer, flush func()) (targetEmitter, error) {
+	return newTargetEmitterWithOptions(proto, w, flush, ConvertOptions{})
+}
+
+func newTargetEmitterWithOptions(proto string, w io.Writer, flush func(), opts ConvertOptions) (targetEmitter, error) {
 	switch proto {
 	case "chat":
-		return &chatEmitter{enc: NewChatStreamEncoder(w), flush: flush}, nil
+		enc := NewChatStreamEncoder(w)
+		enc.ReasoningField = opts.ReasoningField
+		return &chatEmitter{enc: enc, flush: flush}, nil
 	case "messages":
 		return &messagesEmitter{enc: NewMessagesStreamEncoder(w), flush: flush}, nil
 	case "responses":
@@ -660,12 +680,39 @@ func (e *chatEmitter) onComplete(reason string) error {
 	return nil
 }
 
+func writeSSEErrorFrame(w io.Writer, eventName string, payload any) {
+	if w == nil {
+		return
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	if eventName != "" {
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b)
+		return
+	}
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+}
+
+func sseErrorMessage(err error) string {
+	if err == nil {
+		return "upstream stream terminated with error"
+	}
+	return err.Error()
+}
+
 func (e *chatEmitter) onError(err error) error {
-	// P0-3: do NOT emit a finish event, [DONE], or any success terminal
-	// event. The stream is simply truncated — the client observes an
-	// incomplete 200 SSE response and can detect the failure by the
-	// absence of [DONE]. Emitting [DONE] would make a failed generation
-	// look successful.
+	// Never emit finish_reason or [DONE]. If content already started, emit an
+	// explicit SSE error frame so clients know the generation failed.
+	if e.started {
+		writeSSEErrorFrame(e.enc.w, "", map[string]any{
+			"error": map[string]any{
+				"type":    "stream_error",
+				"message": sseErrorMessage(err),
+			},
+		})
+	}
 	if e.flush != nil {
 		e.flush()
 	}
@@ -964,9 +1011,17 @@ func (e *messagesEmitter) onComplete(reason string) error {
 }
 
 func (e *messagesEmitter) onError(err error) error {
-	// P0-3: do NOT emit message_delta/end_turn/message_stop (success terminal
-	// events). The stream is truncated — the client detects the failure by
-	// the absence of message_stop.
+	// Never emit message_delta/end_turn/message_stop. If content already
+	// started, emit an Anthropic SSE error event before closing.
+	if e.started {
+		writeSSEErrorFrame(e.enc.w, "error", map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "api_error",
+				"message": sseErrorMessage(err),
+			},
+		})
+	}
 	if e.flush != nil {
 		e.flush()
 	}
@@ -1277,9 +1332,17 @@ func (e *responsesEmitter) onComplete(reason string) error {
 }
 
 func (e *responsesEmitter) onError(err error) error {
-	// P0-3: do NOT emit response.completed/[DONE] (success terminal events).
-	// The stream is truncated — the client detects the failure by the
-	// absence of response.completed.
+	// Never emit response.completed or [DONE]. If output already started, emit
+	// an explicit Responses SSE error frame before terminating.
+	if e.started {
+		writeSSEErrorFrame(e.enc.w, "error", map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "stream_error",
+				"message": sseErrorMessage(err),
+			},
+		})
+	}
 	if e.flush != nil {
 		e.flush()
 	}

@@ -12,9 +12,9 @@
     <base href="/admin/" />
     <style>[v-cloak]{display:none!important}</style>
     <meta name="theme-color" content="#080b10" />
-    <link rel="stylesheet" href="css/admin.css?v=20260725a" />
-    <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+    <link rel="stylesheet" href="css/admin.css?v=20261202a" />
+    <script src="vendor/vue.global.prod.js"></script>
+    <script src="vendor/chart.umd.min.js"></script>
   </head>
   <body>
     <div id="app" v-cloak>
@@ -185,6 +185,9 @@
               </a>
               <a :class="{active:page==='mappings'}" @click="openPage('mappings')">
                 <span class="icon" v-html="icons.mapping"></span><span>{{t('nav.mappings')}}</span>
+              </a>
+              <a :class="{active:page==='playground'}" @click="openPage('playground')">
+                <span class="icon" v-html="icons.sparkles || icons.radio"></span><span>{{t('nav.playground')}}</span>
               </a>
             </nav>
             <div class="sidebar-status">
@@ -465,6 +468,20 @@
                 </div>
               </div>
 
+              <div class="card" style="margin-bottom:18px">
+                <div class="card-title-row">
+                  <h2>{{t('ops.storageTitle')}}</h2>
+                  <span class="pill">v{{opsDbStats().schema_version || 1}}</span>
+                </div>
+                <div class="storage-grid" style="margin-top:12px;margin-bottom:0">
+                  <div class="storage-tile"><span>{{t('ops.dbSize')}}</span><strong>{{opsFormatBytes(opsDbStats().db_size_bytes)}}</strong></div>
+                  <div class="storage-tile"><span>{{t('ops.walSize')}}</span><strong>{{opsFormatBytes(opsDbStats().wal_size_bytes)}}</strong></div>
+                  <div class="storage-tile"><span>{{t('ops.logRows')}}</span><strong>{{(opsDbStats().usage_log_rows || 0).toLocaleString()}}</strong></div>
+                  <div class="storage-tile"><span>{{t('ops.queuedLogs')}}</span><strong>{{opsDbStats().queued_usage_logs || 0}}</strong></div>
+                  <div class="storage-tile"><span>{{t('ops.droppedLogs')}}</span><strong :style="opsDbStats().dropped_usage_logs>0?'color:var(--red)':''">{{opsDbStats().dropped_usage_logs || 0}}</strong></div>
+                </div>
+              </div>
+
               <div class="chart-grid wide-left">
                 <div class="card chart-card">
                   <div class="card-title-row">
@@ -563,11 +580,38 @@
                     <input v-model="usageFilters.q" :placeholder="t('usage.searchPlaceholder')" @keyup.enter="applyUsageFilters" />
                   </div>
                   <div class="form-group compact-select">
+                    <label>{{t('usage.channel')}}</label>
+                    <select v-model="usageFilters.channel" class="filter-select" @change="applyUsageFilters">
+                      <option value="">{{t('usage.channelAll')}}</option>
+                      <option value="go">go</option>
+                      <option value="zen">zen</option>
+                      <option value="ollama">ollama</option>
+                    </select>
+                  </div>
+                  <div class="form-group compact-select">
                     <label>{{t('usage.status')}}</label>
                     <select v-model="usageFilters.status" @change="applyUsageFilters">
                       <option value="">{{t('usage.all')}}</option>
                       <option value="success">{{t('usage.success')}}</option>
                       <option value="error">{{t('usage.error')}}</option>
+                    </select>
+                  </div>
+                  <div class="form-group compact-select">
+                    <label>{{t('usage.outcomeStatus')}}</label>
+                    <select v-model="usageFilters.outcome_status" class="filter-select" @change="applyUsageFilters">
+                      <option value="">{{t('usage.all')}}</option>
+                      <option value="success">success</option>
+                      <option value="error">error</option>
+                      <option value="outcome_unknown">outcome_unknown</option>
+                    </select>
+                  </div>
+                  <div class="form-group compact-select">
+                    <label>{{t('usage.billingModeLabel')}}</label>
+                    <select v-model="usageFilters.billing_mode" class="filter-select" @change="applyUsageFilters">
+                      <option value="">{{t('usage.all')}}</option>
+                      <option value="upstream">upstream</option>
+                      <option value="estimated">estimated</option>
+                      <option value="unknown">unknown</option>
                     </select>
                   </div>
                   <div class="form-group compact-select">
@@ -577,6 +621,9 @@
                       <option value="chat">{{t('usage.protocolChat')}}</option>
                       <option value="messages">{{t('usage.protocolMessages')}}</option>
                       <option value="responses">{{t('usage.protocolResponses')}}</option>
+                      <option value="embeddings">embeddings</option>
+                      <option value="systemone">systemone</option>
+                      <option value="generate-content">generate-content</option>
                     </select>
                   </div>
                   <div class="form-group compact-select">
@@ -687,11 +734,42 @@
                       <div class="detail-list">
                         <span>{{t('usage.requestId')}}<b>{{usageSelected.request_id || '—'}}</b></span>
                         <span>{{t('table.token')}}<b>{{usageTokenLabel(usageSelected)}}</b></span>
-                        <span>{{t('usage.group')}}<b>{{usageGroupLabel(usageSelected)}}</b></span>
+                        <span>{{t('usage.channel')}}<b>{{usageSelected.final_channel || usageSelected.group || '—'}} ({{usageSelected.inbound_protocol || '—'}} → {{usageSelected.upstream_protocol || '—'}})</b></span>
+                        <span>{{t('usage.outcomeStatus')}}<b>{{usageSelected.outcome_status || '—'}} ({{usageSelected.attempt_count || 0}}x)</b></span>
                         <span>{{t('usage.ipAddress')}}<b>{{usageSelected.ip_address || '—'}}</b></span>
                         <span>{{t('table.duration')}}<b>{{usageDuration(usageSelected.duration_ms)}} · {{t('usage.frt')}} {{usageSelected.first_response_ms ? usageDuration(usageSelected.first_response_ms) : '—'}} · {{t('usage.ttft')}} {{usageSelected.ttft_ms ? usageDuration(usageSelected.ttft_ms) : '—'}}</b></span>
                         <span>{{t('table.stream')}}<b>{{streamLabel(usageSelected.stream)}} · {{t('usage.tps')}} {{usageStreamRate(usageSelected)}}</b></span>
                       </div>
+                    </section>
+
+                    <section class="usage-detail-section" style="grid-column:1 / -1">
+                      <h3>{{t('usage.attemptsTitle')}}</h3>
+                      <div v-if="usageAttemptsLoading" class="hint-text">{{t('usage.loading')}}</div>
+                      <div v-else-if="usageAttempts.length" class="table-wrap">
+                        <table>
+                          <tr>
+                            <th>{{t('usage.attemptNo')}}</th>
+                            <th>{{t('usage.channel')}}</th>
+                            <th>Key</th>
+                            <th>{{t('table.protocol')}}</th>
+                            <th>HTTP</th>
+                            <th>{{t('usage.outcomeStatus')}}</th>
+                            <th>{{t('table.duration')}}</th>
+                            <th>{{t('usage.errorDetail')}}</th>
+                          </tr>
+                          <tr v-for="att in usageAttempts" :key="'att-'+att.id">
+                            <td>#{{att.attempt_no}}</td>
+                            <td>{{att.channel || '—'}}</td>
+                            <td>#{{att.key_id || 0}}</td>
+                            <td>{{att.upstream_protocol || '—'}}</td>
+                            <td><span :class="'badge '+(att.status_code<400?'badge-green':'badge-red')">{{att.status_code}}</span></td>
+                            <td>{{att.outcome_status || '—'}}</td>
+                            <td>{{usageDuration(att.duration_ms)}}</td>
+                            <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis">{{att.error_detail || '—'}}</td>
+                          </tr>
+                        </table>
+                      </div>
+                      <div v-else class="hint-text">{{t('usage.noAttempts')}}</div>
                     </section>
 
                     <section v-if="usageErrorDetail(usageSelected)" class="usage-detail-section error-detail-section">
@@ -727,17 +805,22 @@
               </div>
             </div>
 
-            <!-- Keys -->
-            <div v-if="page==='keys'" class="keys-page">
+            <!-- Channel Keys (Go / Zen / Ollama) -->
+            <div v-if="page==='keys' || page==='zen-keys' || page==='ollama-keys'" class="keys-page">
               <div class="page-hero">
                 <div>
                   <div class="eyebrow">{{t('keys.eyebrow')}}</div>
-                  <h1>{{t('keys.title')}}</h1>
-                  <p>{{t('keys.subtitle')}}</p>
+                  <h1>{{page==='zen-keys'?t('keys.zenTitle'):(page==='ollama-keys'?t('nav.ollama'):t('keys.title'))}}</h1>
+                  <p>{{page==='zen-keys'?t('keys.zenSubtitle'):(page==='ollama-keys'?t('keys.ollamaSubtitle'):t('keys.subtitle'))}}</p>
                 </div>
                 <div class="hero-actions">
-                  <button class="btn btn-ghost" @click="openGithubImportModal">
-                    {{t('keys.githubImport')}}
+                  <button
+                    v-if="page==='keys'"
+                    class="btn btn-ghost"
+                    @click="refreshAllQuotas"
+                    :disabled="refreshingAllQuotas"
+                  >
+                    {{refreshingAllQuotas?t('keys.quotaLoading'):t('keys.refreshAllQuota')}}
                   </button>
                   <button class="btn btn-primary" @click="openKeyModal">
                     {{t('keys.addKey')}}
@@ -752,11 +835,12 @@
                       <th>{{t('table.active')}}</th>
                       <th>{{t('table.key')}}</th>
                       <th>{{t('table.label')}}</th>
+                      <th>{{t('keys.quotaScope')}}</th>
                       <th>{{t('table.weight')}}</th>
                       <th>{{t('table.proxy')}}</th>
                       <th>{{t('table.cooldown')}}</th>
                       <th>{{t('table.usage')}}</th>
-                      <th>{{t('table.goQuota')}}</th>
+                      <th v-if="page==='keys'">{{t('table.goQuota')}}</th>
                       <th>{{t('table.actions')}}</th>
                     </tr>
                     <tr v-for="k in keys" :key="k.id">
@@ -770,231 +854,65 @@
                           ></span
                         ></label>
                       </td>
-                      <td
-                        style="
-                          font-family: monospace;
-                          font-size: 12px;
-                          max-width: 300px;
-                          overflow: hidden;
-                          text-overflow: ellipsis;
-                        "
-                      >
-                        {{k.value}}
+                      <td style="font-family: monospace; font-size: 12px; max-width: 240px; overflow: hidden; text-overflow: ellipsis;">
+                        {{k.value_preview || '—'}}
+                        <span v-if="k.plan_tier" class="badge badge-accent" style="margin-left:6px">{{k.plan_tier}}</span>
                       </td>
                       <td>{{k.label||'—'}}</td>
+                      <td style="font-size:12px">{{k.quota_scope||'—'}}</td>
                       <td>{{k.weight}}</td>
-                      <td
-                        style="
-                          font-size: 12px;
-                          max-width: 200px;
-                          overflow: hidden;
-                          text-overflow: ellipsis;
-                        "
-                      >
+                      <td style="font-size: 12px; max-width: 180px; overflow: hidden; text-overflow: ellipsis;">
                         {{k.proxy_url||'—'}}
                       </td>
                       <td style="font-size: 12px">
-                        {{k.cooldown_until?fmtTime(k.cooldown_until):'—'}}
+                        {{k.cooldown_until?fmtTime(k.cooldown_until, locale):'—'}}
                       </td>
                       <td>{{k.usage_count}}</td>
-                      <td class="quota-cell">
+                      <td v-if="page==='keys'" class="quota-cell">
                         <span v-if="quotaLoading[k.id]" style="color:var(--muted)">{{t('keys.quotaLoading')}}</span>
                         <template v-else-if="quotaData[k.id]">
-                          <template v-if="quotaData[k.id].configured && quotaData[k.id].quota">
-                            <div class="quota-list">
-                              <div
-                                v-for="bucket in quotaBuckets(quotaData[k.id], k.id)"
-                                :key="k.id + '-' + bucket.key"
-                                class="quota-item"
-                              >
-                                <span :class="'badge ' + quotaBadgeClass(bucket.usagePercent)">
-                                  {{bucket.label}}<template v-if="bucket.key !== 'total'"> {{quotaPercent(bucket.usagePercent)}}</template>
+                          <div class="quota-list" v-if="quotaBuckets(quotaData[k.id]).length">
+                            <div
+                              v-for="bucket in quotaBuckets(quotaData[k.id])"
+                              :key="k.id + '-' + bucket.key"
+                              class="quota-item"
+                            >
+                              <div class="quota-bar-head">
+                                <span :class="'badge ' + quotaBadgeClass(bucket.pct, bucket.status)">
+                                  {{bucket.label}} {{quotaPercent(bucket.pct)}}
                                 </span>
-                                <small class="quota-usage">{{quotaUsageLabel(bucket)}}</small>
                                 <small v-if="quotaResetLabel(bucket)" class="quota-reset">{{quotaResetLabel(bucket)}}</small>
                               </div>
-                              <div v-if="quotaCheckedLabel(quotaData[k.id])" class="quota-checked">
-                                {{quotaCheckedLabel(quotaData[k.id])}}
+                              <div class="quota-bar-track">
+                                <div class="quota-bar-fill" :class="quotaBadgeClass(bucket.pct, bucket.status)" :style="{width: quotaBarWidth(bucket.pct)}"></div>
                               </div>
                             </div>
-                          </template>
-                          <template v-else-if="quotaData[k.id].configured">
-                            <span class="badge badge-red" :title="quotaData[k.id].error || ''">{{t('keys.quotaQueryFailed')}}</span>
-                            <div
-                              v-if="quotaWorkspaceCandidates(quotaData[k.id]).length"
-                              style="margin-top:4px;white-space:normal;max-width:260px"
-                            >
-                              <div style="color:var(--muted);margin-bottom:3px">{{t('keys.workspaceCandidates')}}</div>
-                              <button
-                                v-for="candidate in quotaWorkspaceCandidates(quotaData[k.id])"
-                                :key="typeof candidate === 'string' ? candidate : candidate.id"
-                                class="btn btn-ghost btn-xs"
-                                style="font-size:10px;padding:1px 5px;margin:1px;max-width:240px;overflow:hidden;text-overflow:ellipsis"
-                                :title="quotaCandidateLabel(candidate)"
-                                @click.stop="useQuotaWorkspaceCandidate(k.id, candidate)"
-                              >
-                                {{t('keys.useWorkspace')}} {{quotaCandidateLabel(candidate)}}
-                              </button>
+                            <div class="quota-checked" style="display:flex;gap:6px;align-items:center">
+                              <span v-if="quotaCheckedLabel(quotaData[k.id])">{{quotaCheckedLabel(quotaData[k.id])}}</span>
+                              <span v-if="quotaData[k.id].stale" class="badge badge-yellow">{{t('keys.quotaStale')}}</span>
                             </div>
-                            <div
-                              v-else-if="quotaData[k.id].hint"
-                              style="margin-top:3px;color:var(--muted);white-space:normal;max-width:240px"
-                            >
-                              {{quotaData[k.id].hint}}
-                            </div>
-                          </template>
-                          <span v-else class="badge" :title="quotaData[k.id].message || quotaData[k.id].hint || ''">{{t('keys.quotaNotConfigured')}}</span>
+                          </div>
+                          <span v-else-if="quotaData[k.id].quota_error" class="badge badge-red" :title="quotaData[k.id].quota_error">{{t('keys.quotaQueryFailed')}}</span>
+                          <span v-else class="badge">{{t('keys.quotaNotConfigured')}}</span>
                         </template>
                         <span v-else style="color:var(--muted)">—</span>
                       </td>
                       <td class="btn-group">
                         <button
+                          v-if="page==='keys'"
                           class="btn btn-ghost btn-sm"
                           @click="fetchQuota(k.id)"
                           :disabled="quotaLoading[k.id]"
                         >
-                          {{quotaLoading[k.id]?t('keys.quotaLoading'):(quotaData[k.id]?t('keys.refreshQuota'):t('keys.queryQuota'))}}
+                          {{quotaLoading[k.id]?t('keys.quotaLoading'):t('keys.refreshQuota')}}
                         </button>
-                        <button
-                          class="btn btn-ghost btn-sm"
-                          @click="resetCooldown(k.id)"
-                        >
+                        <button class="btn btn-ghost btn-sm" @click="resetCooldown(k.id)">
                           {{t('keys.reset')}}
                         </button>
-                        <button
-                          class="btn btn-ghost btn-sm"
-                          @click="openKeySettings(k)"
-                        >
+                        <button class="btn btn-ghost btn-sm" @click="openKeySettings(k)">
                           {{t('keys.settings')}}
                         </button>
-                        <button
-                          class="btn btn-danger btn-sm"
-                          @click="deleteKey(k.id)"
-                        >
-                          {{t('keys.delete')}}
-                        </button>
-                      </td>
-                    </tr>
-                  </table>
-                </div>
-              </div>
-            </div>
-
-            <!-- Ollama Keys -->
-            <div v-if="page==='ollama-keys'" class="keys-page">
-              <div class="page-hero">
-                <div>
-                  <div class="eyebrow">{{t('keys.eyebrow')}}</div>
-                  <h1>{{t('nav.ollama')}}</h1>
-                  <p>{{t('keys.ollamaSubtitle')}}</p>
-                </div>
-                <div class="hero-actions">
-                  <button class="btn btn-primary" @click="openKeyModal">
-                    {{t('keys.addKey')}}
-                  </button>
-                </div>
-              </div>
-              <div class="card">
-                <h2>{{t('keys.registered',{count:keys.length})}}</h2>
-                <div class="table-wrap">
-                  <table>
-                    <tr>
-                      <th>{{t('table.active')}}</th>
-                      <th>{{t('table.key')}}</th>
-                      <th>{{t('table.label')}}</th>
-                      <th>{{t('table.weight')}}</th>
-                      <th>{{t('table.proxy')}}</th>
-                      <th>{{t('table.cooldown')}}</th>
-                      <th>{{t('table.usage')}}</th>
-                      <th>{{t('table.ollamaQuota')}}</th>
-                      <th>{{t('table.actions')}}</th>
-                    </tr>
-                    <tr v-for="k in keys" :key="k.id">
-                      <td>
-                        <label class="toggle"
-                          ><input
-                            type="checkbox"
-                            :checked="k.enabled"
-                            @change="toggleKey(k.id)" /><span
-                            class="slider"
-                          ></span
-                        ></label>
-                      </td>
-                      <td
-                        style="
-                          font-family: monospace;
-                          font-size: 12px;
-                          max-width: 300px;
-                          overflow: hidden;
-                          text-overflow: ellipsis;
-                        "
-                      >
-                        {{k.value}}
-                      </td>
-                      <td>{{k.label||'—'}}</td>
-                      <td>{{k.weight}}</td>
-                      <td
-                        style="
-                          font-size: 12px;
-                          max-width: 200px;
-                          overflow: hidden;
-                          text-overflow: ellipsis;
-                        "
-                      >
-                        {{k.proxy_url||'—'}}
-                      </td>
-                      <td style="font-size: 12px">
-                        {{k.cooldown_until?fmtTime(k.cooldown_until):'—'}}
-                      </td>
-                      <td>{{k.usage_count}}</td>
-                      <td class="quota-cell">
-                        <span v-if="quotaLoading[k.id]" style="color:var(--muted)">{{t('keys.quotaLoading')}}</span>
-                        <template v-else-if="quotaData[k.id]">
-                          <template v-if="quotaData[k.id].configured && quotaData[k.id].quota">
-                            <div class="quota-list">
-                              <div
-                                v-for="bucket in quotaBuckets(quotaData[k.id], k.id)"
-                                :key="k.id + '-ollama-' + bucket.key"
-                                class="quota-item"
-                              >
-                                <span :class="'badge ' + quotaBadgeClass(bucket.usagePercent)">
-                                  {{bucket.label}}<template v-if="bucket.usagePercent !== null && bucket.usagePercent !== undefined"> {{quotaPercent(bucket.usagePercent)}}</template>
-                                </span>
-                                <small class="quota-usage">{{quotaUsageLabel(bucket)}}</small>
-                                <small v-if="quotaResetLabel(bucket)" class="quota-reset">{{quotaResetLabel(bucket)}}</small>
-                              </div>
-                              <div v-if="quotaData[k.id].plan" class="quota-checked">{{t('keys.quotaPlan')}}: {{quotaData[k.id].plan}}</div>
-                              <div v-if="quotaCheckedLabel(quotaData[k.id])" class="quota-checked">{{quotaCheckedLabel(quotaData[k.id])}}</div>
-                            </div>
-                          </template>
-                          <span v-else class="badge badge-red" :title="quotaData[k.id].error || quotaData[k.id].message || ''">{{quotaData[k.id].error ? t('keys.quotaQueryFailed') : t('keys.quotaNotConfigured')}}</span>
-                        </template>
-                        <span v-else style="color:var(--muted)">—</span>
-                      </td>
-                      <td class="btn-group">
-                        <button
-                          class="btn btn-ghost btn-sm"
-                          @click="fetchQuota(k.id)"
-                          :disabled="quotaLoading[k.id]"
-                        >
-                          {{quotaLoading[k.id]?t('keys.quotaLoading'):(quotaData[k.id]?t('keys.refreshQuota'):t('keys.queryQuota'))}}
-                        </button>
-                        <button
-                          class="btn btn-ghost btn-sm"
-                          @click="resetCooldown(k.id)"
-                        >
-                          {{t('keys.reset')}}
-                        </button>
-                        <button
-                          class="btn btn-ghost btn-sm"
-                          @click="openKeySettings(k)"
-                        >
-                          {{t('keys.settings')}}
-                        </button>
-                        <button
-                          class="btn btn-danger btn-sm"
-                          @click="deleteKey(k.id)"
-                        >
+                        <button class="btn btn-danger btn-sm" @click="deleteKey(k.id)">
                           {{t('keys.delete')}}
                         </button>
                       </td>
@@ -1013,6 +931,9 @@
                   <p>{{t('tokens.subtitle')}}</p>
                 </div>
                 <div class="hero-actions">
+                  <button class="btn btn-ghost" @click="openConnectModal(tokens[0] || null)">
+                    {{t('tokens.connect')}}
+                  </button>
                   <button class="btn btn-primary" @click="openTokenModal">
                     {{t('tokens.createToken')}}
                   </button>
@@ -1027,9 +948,10 @@
                       <th>{{t('table.id')}}</th>
                       <th>{{t('table.token')}}</th>
                       <th>{{t('table.name')}}</th>
-                      <th>{{t('table.description')}}</th>
+                      <th>{{t('tokens.allowedChannels')}}</th>
                       <th>{{t('table.rateLimit')}}</th>
                       <th>{{t('table.requestLimit')}}</th>
+                      <th>{{t('tokens.dailyBudgetCol')}}</th>
                       <th>{{t('tokens.usage')}}</th>
                       <th>{{t('table.expires')}}</th>
                       <th>{{t('table.actions')}}</th>
@@ -1046,12 +968,24 @@
                         ></label>
                       </td>
                       <td>{{tk.id}}</td>
-                      <td style="font-family: monospace; font-size: 12px; max-width: 200px; overflow: hidden; text-overflow: ellipsis;">
-                        {{tk.token}}
-                        <button class="btn btn-ghost btn-xs" style="margin-left:4px" @click="copyText(tk.token)">{{t('tokens.copy')}}</button>
+                      <td style="font-family: monospace; font-size: 12px; max-width: 180px; overflow: hidden; text-overflow: ellipsis;">
+                        {{tk.token_preview||"—"}}
                       </td>
-                      <td>{{tk.name||"—"}}</td>
-                      <td style="font-size: 12px; max-width: 150px; overflow: hidden; text-overflow: ellipsis;">{{tk.description||"—"}}</td>
+                      <td class="token-cell">
+                        <b>{{tk.name||"—"}}</b>
+                        <small v-if="tk.description">{{tk.description}}</small>
+                        <small v-if="tk.allowed_models?.length">{{tk.allowed_models.join(', ')}}</small>
+                      </td>
+                      <td>
+                        <div class="btn-group" style="flex-wrap:wrap;gap:4px">
+                          <span
+                            v-for="ch in (tk.allowed_channels?.length ? tk.allowed_channels : ['go'])"
+                            :key="tk.id+'-ch-'+ch"
+                            class="badge badge-accent"
+                          >{{ch}}</span>
+                          <span v-if="tk.allow_payg_fallback" class="badge badge-yellow">{{t('tokens.paygBadge')}}</span>
+                        </div>
+                      </td>
                       <td>{{tk.rate_limit ? tk.rate_limit + ' req/min' : t('tokens.unlimited')}}</td>
                       <td style="font-size: 12px">
                         <template v-if="tk.max_requests">
@@ -1059,6 +993,7 @@
                         </template>
                         <span v-else>{{t('tokens.unlimited')}}</span>
                       </td>
+                      <td style="font-size: 12px; font-family: monospace">{{dailyBudgetLabel(tk)}}</td>
                       <td class="token-cell">
                         <b>{{tokenUsageMain(tk)}}</b>
                         <small>{{tokenUsageTokens(tk)}}</small>
@@ -1068,6 +1003,12 @@
                         <span class="badge" :class="expiryBadgeClass(tk.expires_at)">{{fmtTokenExpiry(tk.expires_at)}}</span>
                       </td>
                       <td class="btn-group">
+                        <button
+                          class="btn btn-ghost btn-sm"
+                          @click="openConnectModal(tk)"
+                        >
+                          {{t('tokens.connect')}}
+                        </button>
                         <button
                           class="btn btn-ghost btn-sm"
                           @click="openTokenSettings(tk)"
@@ -1173,6 +1114,7 @@
                     <select v-model="modelUpstreamFilter" :aria-label="t('models.filterUpstream')">
                       <option value="all">{{t('models.allUpstreams')}}</option>
                       <option value="go">OpenCode Go</option>
+                      <option value="zen">OpenCode Zen</option>
                       <option value="ollama">Ollama Cloud</option>
                     </select>
                     <select v-model="modelStatusFilter" :aria-label="t('models.filterStatus')">
@@ -1211,6 +1153,7 @@
                         <div class="model-name-line">
                           <strong>{{m.name||m.id}}</strong>
                           <span v-if="m.is_customized" class="badge badge-yellow">{{t('models.customized')}}</span>
+                          <span v-if="m.model_type" class="badge">{{m.model_type}}</span>
                         </div>
                         <code :title="m.id">{{m.id}}</code>
                       </div>
@@ -1238,7 +1181,7 @@
                           OpenRouter · {{t('models.matched')}}
                         </span>
                         <span v-else class="metadata-source-empty">{{t('models.notMatched')}}</span>
-                        <small>{{t('models.contextShort')}} {{fmtNumber(m.context_len || m.context_length)}}</small>
+                        <small>{{t('models.contextShort')}} {{fmtNumber(m.context_len || m.context_length)}}<template v-if="m.output_limit"> / Out {{fmtNumber(m.output_limit)}}</template></small>
                       </div>
 
                       <div class="model-priority-cell">
@@ -1362,6 +1305,89 @@
                 </div>
               </div>
             </div>
+
+            <!-- Safe Admin Playground -->
+            <div v-if="page==='playground'" class="playground-page">
+              <div class="page-hero">
+                <div>
+                  <div class="eyebrow">{{t('playground.eyebrow')}}</div>
+                  <h1>{{t('playground.title')}}</h1>
+                  <p>{{t('playground.subtitle')}}</p>
+                </div>
+                <div class="hero-actions">
+                  <button class="btn btn-primary" @click="runPlayground" :disabled="pgSending">
+                    {{pgSending ? t('playground.running') : t('playground.runBtn')}}
+                  </button>
+                </div>
+              </div>
+              <div class="card">
+                <div class="form-row">
+                  <div class="form-group">
+                    <label>{{t('models.modelId')}}</label>
+                    <input v-model="pgForm.model" list="playground-model-list" placeholder="glm-5.1" />
+                    <datalist id="playground-model-list">
+                      <option v-for="m in models" :key="'pg-'+m.id" :value="m.id">{{m.name||m.id}}</option>
+                    </datalist>
+                  </div>
+                  <div class="form-group">
+                    <label>{{t('usage.channel')}}</label>
+                    <select v-model="pgForm.channel">
+                      <option value="">{{t('playground.channelAuto')}}</option>
+                      <option value="go">OpenCode Go</option>
+                      <option value="zen">OpenCode Zen</option>
+                      <option value="ollama">Ollama Cloud</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label>{{t('models.protocol')}}</label>
+                    <select v-model="pgForm.protocol">
+                      <option value="chat">chat</option>
+                      <option value="messages">messages</option>
+                      <option value="responses">responses</option>
+                      <option value="generate-content">generate-content</option>
+                    </select>
+                  </div>
+                  <div class="form-group" style="max-width:130px">
+                    <label>Max Tokens</label>
+                    <input v-model.number="pgForm.max_tokens" type="number" min="16" max="8192" />
+                  </div>
+                </div>
+                <div class="form-group" style="margin-top:12px">
+                  <label>{{t('playground.promptLabel')}}</label>
+                  <textarea
+                    v-model="pgForm.prompt"
+                    rows="4"
+                    :placeholder="t('playground.promptPlaceholder')"
+                    @keydown.ctrl.enter="runPlayground"
+                  ></textarea>
+                </div>
+              </div>
+              <div v-if="pgResult" class="card" style="margin-top:16px">
+                <div class="btn-group" style="flex-wrap:wrap;gap:8px;margin-bottom:12px">
+                  <span v-if="pgResult.status" class="badge" :class="pgResult.status>=400?'badge-red':'badge-green'">HTTP {{pgResult.status}}</span>
+                  <span v-if="pgResult.channel" class="badge badge-accent">{{pgResult.channel}}</span>
+                  <span v-if="pgResult.upstream_protocol" class="badge">{{pgResult.upstream_protocol}}</span>
+                  <span v-if="pgResult.key_preview" class="badge">{{pgResult.key_preview}}</span>
+                  <span v-if="pgResult.latency_ms!==undefined" class="badge">{{pgResult.latency_ms}} ms</span>
+                </div>
+                <div v-if="pgResult.error" class="form-group">
+                  <label>{{t('table.error')}}</label>
+                  <pre class="playground-output">{{pgResult.error}}</pre>
+                </div>
+                <div v-if="pgResult.reasoning" class="form-group" style="margin-top:12px">
+                  <label>{{t('playground.reasoningTitle')}}</label>
+                  <pre class="playground-output">{{pgResult.reasoning}}</pre>
+                </div>
+                <div v-if="pgResult.text" class="form-group" style="margin-top:12px">
+                  <label>{{t('playground.outputTitle')}}</label>
+                  <pre class="playground-output">{{pgResult.text}}</pre>
+                </div>
+                <div v-if="pgResult.usage" class="form-group" style="margin-top:12px">
+                  <label>Usage</label>
+                  <pre class="playground-output">{{JSON.stringify(pgResult.usage, null, 2)}}</pre>
+                </div>
+              </div>
+            </div>
           </main>
         </div>
         <!-- /app-body -->
@@ -1455,7 +1481,15 @@
                     :checked="newModel.upstreams.includes('go')"
                     @change="setModelUpstreamEnabled('go',$event)"
                   />
-                  <span><strong>OpenCode Go</strong><small>opencode.ai</small></span>
+                  <span><strong>OpenCode Go</strong><small>opencode.ai/go</small></span>
+                </label>
+                <label :class="{'is-selected':newModel.upstreams.includes('zen')}">
+                  <input
+                    type="checkbox"
+                    :checked="newModel.upstreams.includes('zen')"
+                    @change="setModelUpstreamEnabled('zen',$event)"
+                  />
+                  <span><strong>OpenCode Zen</strong><small>opencode.ai/zen</small></span>
                 </label>
                 <label :class="{'is-selected':newModel.upstreams.includes('ollama')}">
                   <input
@@ -1507,6 +1541,9 @@
                         <option value="chat">chat</option>
                         <option value="messages">messages</option>
                         <option value="responses">responses</option>
+                        <option value="embeddings">embeddings</option>
+                        <option value="systemone">systemone</option>
+                        <option value="generate-content">generate-content</option>
                       </select>
                     </div>
                     <div class="form-group">
@@ -1629,6 +1666,29 @@
           </div>
           <div class="form-row">
             <div class="form-group">
+              <label>{{t('tokens.allowedChannels')}}</label>
+              <div class="btn-group" style="flex-wrap:wrap;gap:10px;padding:6px 0">
+                <label v-for="ch in ['go','zen','ollama']" :key="'tk-ch-'+ch" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+                  <input
+                    type="checkbox"
+                    :checked="newToken.allowed_channels.includes(ch)"
+                    @change="toggleTokenChannel(ch, $event.target.checked)"
+                  />
+                  <span>{{ch === 'go' ? 'OpenCode Go' : ch === 'zen' ? 'OpenCode Zen' : 'Ollama Cloud'}}</span>
+                </label>
+              </div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="checkbox" v-model="newToken.allow_payg_fallback" />
+                <span>{{t('tokens.allowPaygFallback')}}</span>
+              </label>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
               <label>{{t('tokens.rateLimit')}}</label>
               <input
                 v-model.number="newToken.rate_limit"
@@ -1649,10 +1709,29 @@
           </div>
           <div class="form-row">
             <div class="form-group">
+              <label>{{t('tokens.dailyBudgetUsd')}}</label>
+              <input
+                v-model="newToken.daily_cost_limit_usd"
+                type="number"
+                min="0"
+                step="0.01"
+                :placeholder="t('tokens.dailyBudgetPlaceholder')"
+              />
+            </div>
+            <div class="form-group">
               <label>{{t('tokens.expiresAt')}}</label>
               <input
                 v-model="newToken.expires_at"
                 type="datetime-local"
+              />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>{{t('tokens.allowedModels')}}</label>
+              <input
+                v-model="newToken.allowed_models_text"
+                :placeholder="t('tokens.allowedModelsPlaceholder')"
               />
             </div>
           </div>
@@ -1667,7 +1746,61 @@
         </div>
       </div>
 
-      <!-- Key Create Modal -->
+      <!-- One-time Secret Modal -->
+      <div
+        v-if="showSecretModal"
+        class="modal-overlay"
+        @click.self="closeSecretModal"
+      >
+        <div class="modal">
+          <h2>{{t('tokens.secretModalTitle')}}</h2>
+          <p v-if="createdTokenName" style="font-weight:600;margin-bottom:6px">{{createdTokenName}}</p>
+          <p class="hint-text" style="color:var(--yellow);margin-bottom:10px">{{t('tokens.secretWarning')}}</p>
+          <pre class="code-snippet-box"><code>{{createdTokenSecret}}</code></pre>
+          <div class="btn-group" style="margin-top:12px">
+            <button class="btn btn-primary" @click="copyText(createdTokenSecret)">{{t('tokens.copy')}}</button>
+            <button class="btn btn-ghost" @click="closeSecretModal">{{t('common.close')}}</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Client Connect Snippets Modal -->
+      <div
+        v-if="showConnectModal"
+        class="modal-overlay"
+        @click.self="closeConnectModal"
+      >
+        <div class="modal" style="max-width:680px">
+          <h2>{{t('tokens.connectTitle')}}</h2>
+          <p class="hint-text" style="margin-bottom:12px">{{t('tokens.connectHint')}}</p>
+          <div class="form-group">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <label style="margin:0">OpenCode (`opencode.json`)</label>
+              <button class="btn btn-ghost btn-xs" @click="copyText(connectOpenCodeSnippet())">{{t('tokens.copy')}}</button>
+            </div>
+            <pre class="code-snippet-box"><code>{{connectOpenCodeSnippet()}}</code></pre>
+          </div>
+          <div class="form-group" style="margin-top:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <label style="margin:0">Claude Code / Anthropic SDK (`env`)</label>
+              <button class="btn btn-ghost btn-xs" @click="copyText(connectClaudeCodeSnippet())">{{t('tokens.copy')}}</button>
+            </div>
+            <pre class="code-snippet-box"><code>{{connectClaudeCodeSnippet()}}</code></pre>
+          </div>
+          <div class="form-group" style="margin-top:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <label style="margin:0">OpenAI Codex (`~/.codex/config.toml`)</label>
+              <button class="btn btn-ghost btn-xs" @click="copyText(connectCodexSnippet())">{{t('tokens.copy')}}</button>
+            </div>
+            <pre class="code-snippet-box"><code>{{connectCodexSnippet()}}</code></pre>
+          </div>
+          <div class="btn-group" style="margin-top:14px">
+            <button class="btn btn-primary" @click="closeConnectModal">{{t('common.close')}}</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Key Create / Edit Modal -->
       <div
         v-if="showKeyModal"
         class="modal-overlay"
@@ -1675,64 +1808,14 @@
       >
         <div class="modal">
           <h2>{{editingKeyId?t('keys.updateKey'):t('keys.addKey')}}</h2>
-          <div v-if="!editingKeyId && currentGroup==='go'" class="github-import-box">
-            <h3>{{t('keys.githubImportTitle')}}</h3>
-            <p class="hint-text">{{t('keys.githubImportHint')}}</p>
-            <div class="form-row">
-              <div class="form-group">
-                <label>{{t('keys.githubLogin')}}</label>
-                <input
-                  v-model="githubImport.username"
-                  autocomplete="username"
-                  :placeholder="t('keys.githubLoginPlaceholder')"
-                />
-              </div>
-              <div class="form-group">
-                <label>{{t('keys.githubPassword')}}</label>
-                <input
-                  v-model="githubImport.password"
-                  type="password"
-                  autocomplete="current-password"
-                  :placeholder="t('keys.githubPasswordPlaceholder')"
-                />
-              </div>
-            </div>
-            <div class="form-row">
-              <div class="form-group">
-                <label>{{t('keys.githubOtp')}}</label>
-                <input
-                  v-model="githubImport.otp"
-                  inputmode="numeric"
-                  autocomplete="one-time-code"
-                  :placeholder="t('keys.githubOtpPlaceholder')"
-                />
-              </div>
-              <div class="form-group">
-                <label>{{t('keys.githubTotpSecret')}}</label>
-                <input
-                  v-model="githubImport.totp_secret"
-                  type="password"
-                  autocomplete="off"
-                  :placeholder="t('keys.githubTotpSecretPlaceholder')"
-                />
-              </div>
-            </div>
-            <button
-              class="btn btn-primary"
-              style="width:100%"
-              @click="importGithubKey"
-              :disabled="githubImportLoading"
-            >
-              {{githubImportLoading?t('keys.githubImporting'):t('keys.githubImportAction')}}
-            </button>
-            <div style="border-top:1px solid var(--border);margin:14px 0 8px"></div>
-          </div>
           <div class="form-row">
             <div class="form-group">
               <label>{{t('keys.keyValue')}}</label>
               <input
                 v-model="newKey.value"
-                :placeholder="editingKeyId?t('keys.keepExisting'):(currentGroup==='ollama'?'ollama_xxxx':'opencode_xxxx')"
+                type="password"
+                autocomplete="off"
+                :placeholder="editingKeyId?t('keys.keepExisting'):(currentGroup==='ollama'?'ollama_xxxx':'sk-... / opencode_xxxx')"
               />
             </div>
           </div>
@@ -1753,50 +1836,27 @@
           </div>
           <div class="form-row">
             <div class="form-group">
+              <label>{{t('keys.quotaScope')}}</label>
+              <input
+                v-model="newKey.quota_scope"
+                :placeholder="t('keys.quotaScopePlaceholder')"
+              />
+            </div>
+            <div class="form-group">
+              <label>{{t('keys.planTier')}}</label>
+              <input
+                v-model="newKey.plan_tier"
+                placeholder="go / zen / team"
+              />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
               <label>{{t('keys.proxyUrl')}}</label>
               <input
                 v-model="newKey.proxy_url"
                 placeholder="http://proxy:8080"
               />
-            </div>
-          </div>
-          <div v-if="currentGroup==='go'" style="border-top:1px solid var(--border);margin:8px 0">
-            <h3 style="margin:8px 0;font-size:14px">Go 订阅限额查询（可选）</h3>
-            <div class="form-row">
-              <div class="form-group">
-                <label>Cookie</label>
-                <input
-                  v-model="newKey.cookie"
-                  @blur="normalizeKeyCookie"
-                  placeholder="可粘贴 Cookie: auth=... / auth=... / Fe26..."
-                />
-                <small class="hint-text">自动识别并保存为 auth=&lt;token&gt;，可直接粘贴浏览器 Cookie 请求头。</small>
-              </div>
-            </div>
-            <div class="form-row">
-              <div class="form-group">
-                <label>Workspace ID（可选）</label>
-                <input
-                  v-model="newKey.workspace_id"
-                  @blur="normalizeKeyWorkspace"
-                  placeholder="wrk_... 或 https://opencode.ai/workspace/wrk_.../go"
-                />
-                <small class="hint-text">可直接粘贴工作区页面 URL；留空时使用 Cookie 自动获取。</small>
-              </div>
-            </div>
-          </div>
-          <div v-else-if="currentGroup==='ollama'" style="border-top:1px solid var(--border);margin:8px 0">
-            <h3 style="margin:8px 0;font-size:14px">{{t('keys.ollamaUsageTitle')}}</h3>
-            <div class="form-row">
-              <div class="form-group">
-                <label>{{t('keys.ollamaCookie')}}</label>
-                <input
-                  v-model="newKey.cookie"
-                  @blur="normalizeKeyCookie"
-                  placeholder="Cookie: session=...; other=..."
-                />
-                <small class="hint-text">{{t('keys.ollamaCookieHint')}}</small>
-              </div>
             </div>
           </div>
           <div class="btn-group">

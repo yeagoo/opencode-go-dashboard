@@ -14,6 +14,7 @@ import { useModels } from "./pages/models.js?v=20260719a";
 import { useMappings } from "./pages/mappings.js?v=20260624a";
 import { useOps } from "./pages/ops.js?v=20260624a";
 import { useUsage } from "./pages/usage.js?v=20260624a";
+import { usePlayground } from "./pages/playground.js?v=20261202a";
 
 const { createApp, reactive, ref, watch } = Vue;
 
@@ -32,12 +33,13 @@ createApp({
     const channelOpen = ref(false);
     const channels = reactive([
       { id: 'opencode', page: 'keys', labelKey: 'nav.opencode' },
+      { id: 'zen', page: 'zen-keys', labelKey: 'nav.zen' },
       { id: 'ollama', page: 'ollama-keys', labelKey: 'nav.ollama' },
     ]);
 
     // 版本与更新检查
     const appVersion = ref("");
-    const githubUrl = ref("https://github.com/xb0or/opencode-GO");
+    const githubUrl = ref("https://github.com/yeagoo/opencode-go-dashboard");
     const latestVersion = ref("");
     const updateAvailable = ref(false);
     const updateChecking = ref(false);
@@ -257,6 +259,7 @@ createApp({
     const tokens = useTokens(api, showToast, t, showConfirm);
     const models = useModels(api, showToast, t, showConfirm);
     const mappings = useMappings(api, showToast, t, showConfirm);
+    const playground = usePlayground(api, showToast, t);
 
     // ─── 初始化 ───────────────────────────────────────
     if (token.value) dashboard.load();
@@ -281,17 +284,21 @@ createApp({
     }
 
     function openPage(nextPage) {
-      if (nextPage !== "keys" && nextPage !== "ollama-keys") keys.stopQuotaTicker();
+      if (nextPage !== "keys" && nextPage !== "zen-keys" && nextPage !== "ollama-keys") keys.stopQuotaTicker();
       page.value = nextPage;
       if (channels.some(ch => ch.page === nextPage)) channelOpen.value = true;
       if (nextPage === "dashboard") dashboard.load();
       else if (nextPage === "ops") ops.load();
       else if (nextPage === "usage") usage.load();
       else if (nextPage === "keys") keys.load("go");
+      else if (nextPage === "zen-keys") keys.load("zen");
       else if (nextPage === "ollama-keys") keys.load("ollama");
       else if (nextPage === "tokens") tokens.load();
       else if (nextPage === "models") models.load();
       else if (nextPage === "mappings") mappings.load();
+      else if (nextPage === "playground") {
+        models.load().then(() => playground.initDefaults(models.models.value));
+      }
     }
     function toggleChannel() {
       channelOpen.value = !channelOpen.value;
@@ -360,6 +367,8 @@ createApp({
       opsDuration: ops.formatDuration,
       opsRate: ops.formatRate,
       opsPool: ops.pool,
+      opsDbStats: ops.dbStats,
+      opsFormatBytes: ops.formatBytes,
       opsHealthScore: ops.healthScore,
       opsRecentErrors: ops.recentErrors,
       opsUpdatedLabel: ops.updatedLabel,
@@ -371,6 +380,8 @@ createApp({
       usagePagination: usage.pagination,
       usageSummary: usage.summary,
       usageSelected: usage.selected,
+      usageAttempts: usage.attempts,
+      usageAttemptsLoading: usage.attemptsLoading,
       loadUsage: usage.load,
       applyUsageFilters: usage.apply,
       resetUsageFilters: usage.reset,
@@ -401,44 +412,49 @@ createApp({
       // 密钥管理
       keys: keys.keys,
       newKey: keys.newKey,
-      githubImport: keys.githubImport,
-      githubImportLoading: keys.githubImportLoading,
       editingKeyId: keys.editingKeyId,
       showKeyModal: keys.showKeyModal,
       quotaLoading: keys.quotaLoading,
       quotaData: keys.quotaData,
+      refreshingAllQuotas: keys.refreshingAll,
       openKeyModal: keys.openKeyModal,
-      openGithubImportModal: keys.openGithubImportModal,
       openKeySettings: keys.openKeySettings,
       closeKeyModal: keys.closeKeyModal,
       loadKeys: keys.load,
       currentGroup: keys.currentGroup,
       addKey: keys.add,
-      importGithubKey: keys.importGithubKey,
       toggleKey: keys.toggle,
       resetCooldown: keys.resetCooldown,
       fetchQuota: keys.fetchQuota,
-      useQuotaWorkspaceCandidate: keys.useQuotaWorkspaceCandidate,
+      refreshAllQuotas: keys.refreshAllQuotas,
       deleteKey: keys.remove,
       quotaPercent: keys.quotaPercent,
+      quotaBarWidth: keys.quotaBarWidth,
       quotaBadgeClass: keys.quotaBadgeClass,
       quotaBuckets: keys.quotaBuckets,
       quotaResetLabel: keys.quotaResetLabel,
-      quotaUsageLabel: keys.quotaUsageLabel,
       quotaCheckedLabel: keys.quotaCheckedLabel,
-      quotaWorkspaceCandidates: keys.quotaWorkspaceCandidates,
-      quotaCandidateLabel: keys.quotaCandidateLabel,
-      normalizeKeyCookie: keys.normalizeKeyCookie,
-      normalizeKeyWorkspace: keys.normalizeKeyWorkspace,
 
       // 令牌管理
       tokens: tokens.tokens,
       newToken: tokens.newToken,
       editingTokenId: tokens.editingTokenId,
       showTokenModal: tokens.showTokenModal,
+      showSecretModal: tokens.showSecretModal,
+      createdTokenSecret: tokens.createdTokenSecret,
+      createdTokenName: tokens.createdTokenName,
+      showConnectModal: tokens.showConnectModal,
+      connectToken: tokens.connectToken,
       openTokenModal: tokens.openTokenModal,
       openTokenSettings: tokens.openTokenSettings,
       closeTokenModal: tokens.closeTokenModal,
+      closeSecretModal: tokens.closeSecretModal,
+      openConnectModal: tokens.openConnectModal,
+      closeConnectModal: tokens.closeConnectModal,
+      toggleTokenChannel: tokens.toggleChannelSelection,
+      connectOpenCodeSnippet: tokens.connectOpenCodeSnippet,
+      connectClaudeCodeSnippet: tokens.connectClaudeCodeSnippet,
+      connectCodexSnippet: tokens.connectCodexSnippet,
       loadTokens: tokens.load,
       addToken: tokens.add,
       toggleToken: tokens.toggle,
@@ -448,9 +464,16 @@ createApp({
       requestUsedLabel: tokens.requestUsedLabel,
       requestUsedPercent: tokens.requestUsedPercent,
       requestBadgeClass: tokens.requestBadgeClass,
+      dailyBudgetLabel: tokens.dailyBudgetLabel,
       tokenUsageMain: tokens.tokenUsageMain,
       tokenUsageTokens: tokens.tokenUsageTokens,
       tokenUsageWindows: tokens.tokenUsageWindows,
+
+      // Playground
+      pgForm: playground.form,
+      pgSending: playground.sending,
+      pgResult: playground.result,
+      runPlayground: playground.run,
 
       // 模型管理
       models: models.models,

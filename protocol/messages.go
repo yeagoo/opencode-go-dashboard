@@ -20,11 +20,13 @@ type MsgRequest struct {
 	ToolChoice    json.RawMessage `json:"tool_choice,omitempty"`
 	TopP          *float64        `json:"top_p,omitempty"`
 	StopSequences []string        `json:"stop_sequences,omitempty"`
+	Thinking      json.RawMessage `json:"thinking,omitempty"`
 }
 
 type MsgSystemBlock struct {
-	Type string `json:"type"` // text
-	Text string `json:"text"`
+	Type         string          `json:"type"` // text
+	Text         string          `json:"text"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 type MsgMessage struct {
@@ -33,16 +35,19 @@ type MsgMessage struct {
 }
 
 type MsgContent struct {
-	Type      string          `json:"type"` // text | image | tool_use | tool_result
-	Text      string          `json:"text,omitempty"`
-	Source    *MsgImageSource `json:"source,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   any             `json:"content,omitempty"` // string | []MsgContent for tool_result
-	IsError   bool            `json:"is_error,omitempty"`
-	Thinking  string          `json:"thinking,omitempty"`
+	Type         string          `json:"type"` // text | image | tool_use | tool_result | thinking | redacted_thinking
+	Text         string          `json:"text,omitempty"`
+	Source       *MsgImageSource `json:"source,omitempty"`
+	ID           string          `json:"id,omitempty"`
+	Name         string          `json:"name,omitempty"`
+	Input        json.RawMessage `json:"input,omitempty"`
+	ToolUseID    string          `json:"tool_use_id,omitempty"`
+	Content      any             `json:"content,omitempty"` // string | []MsgContent for tool_result
+	IsError      bool            `json:"is_error,omitempty"`
+	Thinking     string          `json:"thinking,omitempty"`
+	Signature    string          `json:"signature,omitempty"`
+	Data         string          `json:"data,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 type MsgImageSource struct {
@@ -53,9 +58,10 @@ type MsgImageSource struct {
 }
 
 type MsgTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 // MsgResponse is the wire format for a non-streaming response.
@@ -89,10 +95,11 @@ type MsgStreamEvent struct {
 }
 
 type MsgDelta struct {
-	Type        string `json:"type,omitempty"` // text_delta | input_json_delta | thinking_delta
+	Type        string `json:"type,omitempty"` // text_delta | input_json_delta | thinking_delta | signature_delta
 	Text        string `json:"text,omitempty"`
 	PartialJSON string `json:"partial_json,omitempty"`
 	Thinking    string `json:"thinking,omitempty"`
+	Signature   string `json:"signature,omitempty"`
 	StopReason  string `json:"stop_reason,omitempty"`
 }
 
@@ -112,6 +119,7 @@ func DecodeMessagesRequest(data []byte) (*IRRequest, error) {
 		ToolChoice:  req.ToolChoice,
 		TopP:        req.TopP,
 		Stop:        req.StopSequences,
+		Thinking:    req.Thinking,
 	}
 	// Parse system field.
 	switch v := req.System.(type) {
@@ -121,11 +129,18 @@ func DecodeMessagesRequest(data []byte) (*IRRequest, error) {
 		for _, item := range v {
 			b, _ := json.Marshal(item)
 			var sb MsgSystemBlock
-			if json.Unmarshal(b, &sb) == nil && sb.Text != "" {
-				if ir.System != "" {
-					ir.System += "\n"
+			if json.Unmarshal(b, &sb) == nil {
+				if sb.Text != "" {
+					if ir.System != "" {
+						ir.System += "\n"
+					}
+					ir.System += sb.Text
 				}
-				ir.System += sb.Text
+				ir.SystemBlocks = append(ir.SystemBlocks, IRSystemBlock{
+					Type:         sb.Type,
+					Text:         sb.Text,
+					CacheControl: sb.CacheControl,
+				})
 			}
 		}
 	}
@@ -134,9 +149,10 @@ func DecodeMessagesRequest(data []byte) (*IRRequest, error) {
 	}
 	for _, t := range req.Tools {
 		ir.Tools = appendIRToolIfValid(ir.Tools, IRTool{
-			Name:        t.Name,
-			Description: t.Description,
-			Parameters:  t.InputSchema,
+			Name:         t.Name,
+			Description:  t.Description,
+			Parameters:   t.InputSchema,
+			CacheControl: t.CacheControl,
 		})
 	}
 	return ir, nil
@@ -153,22 +169,44 @@ func EncodeMessagesRequest(ir *IRRequest) ([]byte, error) {
 		ToolChoice:    normalizeToolChoiceForMessages(ir.ToolChoice, tools),
 		TopP:          ir.TopP,
 		StopSequences: ir.Stop,
+		Thinking:      ir.Thinking,
 	}
-	if ir.System != "" {
+	if len(ir.SystemBlocks) > 0 {
+		var blocks []MsgSystemBlock
+		for _, sb := range ir.SystemBlocks {
+			typ := sb.Type
+			if typ == "" {
+				typ = "text"
+			}
+			blocks = append(blocks, MsgSystemBlock{
+				Type:         typ,
+				Text:         sb.Text,
+				CacheControl: sb.CacheControl,
+			})
+		}
+		req.System = blocks
+	} else if ir.System != "" {
 		req.System = ir.System
 	}
 	// Anthropic only allows user/assistant in messages; system is separate.
 	for _, m := range ir.Messages {
 		if isSystemLikeRole(m.Role) {
-			// Fold system messages into the system field.
-			if req.System == nil {
-				req.System = m.Text
+			sysText := m.Text
+			if sysText == "" {
+				sysText = messageTextForSystem(m)
+			}
+			if blocks, ok := req.System.([]MsgSystemBlock); ok {
+				if sysText != "" {
+					req.System = append(blocks, MsgSystemBlock{Type: "text", Text: sysText})
+				}
+			} else if req.System == nil {
+				req.System = sysText
 			} else {
 				existing, _ := req.System.(string)
-				if existing != "" {
+				if existing != "" && sysText != "" {
 					existing += "\n"
 				}
-				existing += m.Text
+				existing += sysText
 				req.System = existing
 			}
 			continue
@@ -177,9 +215,10 @@ func EncodeMessagesRequest(ir *IRRequest) ([]byte, error) {
 	}
 	for _, t := range tools {
 		req.Tools = append(req.Tools, MsgTool{
-			Name:        t.Name,
-			Description: t.Description,
-			InputSchema: t.Parameters,
+			Name:         t.Name,
+			Description:  t.Description,
+			InputSchema:  t.Parameters,
+			CacheControl: t.CacheControl,
 		})
 	}
 	return json.Marshal(req)
@@ -298,11 +337,14 @@ func DecodeMessagesStreamEvent(data []byte) (*IRStreamEvent, error) {
 		if ev.ContentBlock != nil {
 			ir.Choice = &IRChoice{Index: ev.Index}
 			ir.Choice.Delta = &IRMessage{Role: "assistant"}
-			if ev.ContentBlock.Type == "text" {
+			switch ev.ContentBlock.Type {
+			case "text":
 				ir.Choice.Delta.Content = []IRContent{{Type: "text"}}
-			} else if ev.ContentBlock.Type == "thinking" {
-				ir.Choice.Delta.Content = []IRContent{{Type: "thinking"}}
-			} else if ev.ContentBlock.Type == "tool_use" {
+			case "thinking":
+				ir.Choice.Delta.Content = []IRContent{{Type: "thinking", Signature: ev.ContentBlock.Signature}}
+			case "redacted_thinking":
+				ir.Choice.Delta.Content = []IRContent{{Type: "redacted_thinking", Data: ev.ContentBlock.Data}}
+			case "tool_use":
 				// P1-2: preserve the upstream tool index (the content block
 				// index) on the IR tool call so the target emitter can route
 				// interleaved tool deltas to the correct block.
@@ -319,6 +361,8 @@ func DecodeMessagesStreamEvent(data []byte) (*IRStreamEvent, error) {
 			case "thinking_delta":
 				ir.ContentDelta = ev.Delta.Thinking
 				ir.Choice.Delta.Content = []IRContent{{Type: "thinking", Text: ev.Delta.Thinking}}
+			case "signature_delta":
+				ir.Choice.Delta.Content = []IRContent{{Type: "thinking", Signature: ev.Delta.Signature}}
 			case "input_json_delta":
 				ir.ToolCallDelta = &IRToolCallDelta{Index: ev.Index, Arguments: ev.Delta.PartialJSON}
 			}
@@ -489,15 +533,27 @@ func msgMsgToIR(m MsgMessage) IRMessage {
 	for _, c := range content {
 		switch c.Type {
 		case "text":
-			ir.Content = append(ir.Content, IRContent{Type: "text", Text: c.Text})
+			ir.Content = append(ir.Content, IRContent{Type: "text", Text: c.Text, CacheControl: c.CacheControl})
 		case "thinking":
-			ir.Content = append(ir.Content, IRContent{Type: "thinking", Text: c.Thinking})
+			ir.Content = append(ir.Content, IRContent{
+				Type:         "thinking",
+				Text:         c.Thinking,
+				Signature:    c.Signature,
+				CacheControl: c.CacheControl,
+			})
+		case "redacted_thinking":
+			ir.Content = append(ir.Content, IRContent{
+				Type:         "redacted_thinking",
+				Data:         c.Data,
+				CacheControl: c.CacheControl,
+			})
 		case "image":
 			if c.Source == nil {
 				continue
 			}
 			ir.Content = append(ir.Content, IRContent{
-				Type: "image",
+				Type:         "image",
+				CacheControl: c.CacheControl,
 				Source: &IRImageSource{
 					Type:      c.Source.Type,
 					MediaType: c.Source.MediaType,
@@ -507,10 +563,11 @@ func msgMsgToIR(m MsgMessage) IRMessage {
 			})
 		case "tool_use":
 			ir.Content = append(ir.Content, IRContent{
-				Type:  "tool_use",
-				ID:    c.ID,
-				Name:  c.Name,
-				Input: c.Input,
+				Type:         "tool_use",
+				ID:           c.ID,
+				Name:         c.Name,
+				Input:        c.Input,
+				CacheControl: c.CacheControl,
 			})
 			ir.ToolCalls = appendIRToolCallIfValid(ir.ToolCalls, IRToolCall{
 				ID:        c.ID,
@@ -519,9 +576,10 @@ func msgMsgToIR(m MsgMessage) IRMessage {
 			})
 		case "tool_result":
 			irContent := IRContent{
-				Type:    "tool_result",
-				ToolID:  c.ToolUseID,
-				IsError: c.IsError,
+				Type:         "tool_result",
+				ToolID:       c.ToolUseID,
+				IsError:      c.IsError,
+				CacheControl: c.CacheControl,
 			}
 			if c.Content != nil {
 				if s, ok := c.Content.(string); ok {
@@ -544,11 +602,20 @@ func msgMsgToIR(m MsgMessage) IRMessage {
 			ir.ToolCallID = c.ToolUseID
 		}
 	}
-	// shorthand: if only text content and no tool calls, set Text
-	if len(ir.Content) == 1 && ir.Content[0].Type == "text" && len(ir.ToolCalls) == 0 {
+	// shorthand: if only text content (without cache_control) and no tool calls, set Text
+	if len(ir.Content) == 1 && ir.Content[0].Type == "text" && len(ir.Content[0].CacheControl) == 0 && len(ir.ToolCalls) == 0 {
 		ir.Text = ir.Content[0].Text
 	}
 	return ir
+}
+
+func msgHasPreservedBlockMeta(content []IRContent) bool {
+	for _, c := range content {
+		if c.Type == "thinking" || c.Type == "redacted_thinking" || len(c.CacheControl) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func irMsgToMsg(m IRMessage) MsgMessage {
@@ -557,44 +624,82 @@ func irMsgToMsg(m IRMessage) MsgMessage {
 	if m.Role == "system" {
 		mm.Role = "user"
 	}
-	// Text shorthand
-	if text := visibleText(m); text != "" && len(m.ToolCalls) == 0 && (len(m.Content) == 0 || !hasContentType(m.Content, "thinking")) {
+	// Text shorthand only when no thinking/redacted_thinking/cache_control metadata needs preservation.
+	if text := visibleText(m); text != "" && len(m.ToolCalls) == 0 && !msgHasPreservedBlockMeta(m.Content) && len(m.Content) <= 1 {
 		mm.Content, _ = json.Marshal(text)
 		return mm
 	}
 	var blocks []MsgContent
+	hasText := false
+	emittedToolIDs := map[string]bool{}
 	for _, c := range m.Content {
 		switch c.Type {
 		case "text":
-			blocks = append(blocks, MsgContent{Type: "text", Text: c.Text})
+			blocks = append(blocks, MsgContent{Type: "text", Text: c.Text, CacheControl: c.CacheControl})
+			hasText = true
 		case "thinking":
-			blocks = append(blocks, MsgContent{Type: "thinking", Thinking: c.Text})
+			blocks = append(blocks, MsgContent{
+				Type:         "thinking",
+				Thinking:     c.Text,
+				Signature:    c.Signature,
+				CacheControl: c.CacheControl,
+			})
+		case "redacted_thinking":
+			blocks = append(blocks, MsgContent{
+				Type:         "redacted_thinking",
+				Data:         c.Data,
+				CacheControl: c.CacheControl,
+			})
 		case "image":
 			if c.Source != nil {
 				blocks = append(blocks, MsgContent{
-					Type:   "image",
-					Source: &MsgImageSource{Type: c.Source.Type, MediaType: c.Source.MediaType, Data: c.Source.Data, URL: c.Source.URL},
+					Type:         "image",
+					CacheControl: c.CacheControl,
+					Source:       &MsgImageSource{Type: c.Source.Type, MediaType: c.Source.MediaType, Data: c.Source.Data, URL: c.Source.URL},
 				})
 			}
 		case "tool_use":
 			blocks = append(blocks, MsgContent{
-				Type:  "tool_use",
-				ID:    c.ID,
-				Name:  c.Name,
-				Input: c.Input,
+				Type:         "tool_use",
+				ID:           c.ID,
+				Name:         c.Name,
+				Input:        c.Input,
+				CacheControl: c.CacheControl,
 			})
+			if c.ID != "" {
+				emittedToolIDs[c.ID] = true
+			}
 		case "tool_result":
 			var content any
 			if c.Text != "" {
 				content = c.Text
 			}
 			blocks = append(blocks, MsgContent{
-				Type:      "tool_result",
-				ToolUseID: c.ToolID,
-				IsError:   c.IsError,
-				Content:   content,
+				Type:         "tool_result",
+				ToolUseID:    c.ToolID,
+				IsError:      c.IsError,
+				Content:      content,
+				CacheControl: c.CacheControl,
 			})
 		}
+	}
+	if text := visibleText(m); text != "" && !hasText {
+		blocks = append(blocks, MsgContent{Type: "text", Text: text})
+	}
+	for _, tc := range m.ToolCalls {
+		if tc.ID != "" && emittedToolIDs[tc.ID] {
+			continue
+		}
+		input := json.RawMessage(tc.Arguments)
+		if len(input) == 0 {
+			input = json.RawMessage(`{}`)
+		}
+		blocks = append(blocks, MsgContent{
+			Type:  "tool_use",
+			ID:    tc.ID,
+			Name:  tc.Name,
+			Input: input,
+		})
 	}
 	mm.Content, _ = json.Marshal(blocks)
 	return mm
@@ -605,11 +710,13 @@ func msgContentToIRMessage(content []MsgContent) IRMessage {
 	for _, c := range content {
 		switch c.Type {
 		case "text":
-			ir.Content = append(ir.Content, IRContent{Type: "text", Text: c.Text})
+			ir.Content = append(ir.Content, IRContent{Type: "text", Text: c.Text, CacheControl: c.CacheControl})
 		case "thinking":
-			ir.Content = append(ir.Content, IRContent{Type: "thinking", Text: c.Thinking})
+			ir.Content = append(ir.Content, IRContent{Type: "thinking", Text: c.Thinking, Signature: c.Signature, CacheControl: c.CacheControl})
+		case "redacted_thinking":
+			ir.Content = append(ir.Content, IRContent{Type: "redacted_thinking", Data: c.Data, CacheControl: c.CacheControl})
 		case "tool_use":
-			ir.Content = append(ir.Content, IRContent{Type: "tool_use", ID: c.ID, Name: c.Name, Input: c.Input})
+			ir.Content = append(ir.Content, IRContent{Type: "tool_use", ID: c.ID, Name: c.Name, Input: c.Input, CacheControl: c.CacheControl})
 			ir.ToolCalls = appendIRToolCallIfValid(ir.ToolCalls, IRToolCall{ID: c.ID, Name: c.Name, Arguments: string(c.Input)})
 		}
 	}
@@ -629,17 +736,19 @@ func irMsgToMsgContent(m IRMessage) []MsgContent {
 	for _, c := range m.Content {
 		switch c.Type {
 		case "text":
-			out = append(out, MsgContent{Type: "text", Text: c.Text})
+			out = append(out, MsgContent{Type: "text", Text: c.Text, CacheControl: c.CacheControl})
 			hasTextBlock = true
 		case "tool_use":
-			out = append(out, MsgContent{Type: "tool_use", ID: c.ID, Name: c.Name, Input: c.Input})
+			out = append(out, MsgContent{Type: "tool_use", ID: c.ID, Name: c.Name, Input: c.Input, CacheControl: c.CacheControl})
 			if c.ID != "" {
 				emittedToolUseIDs[c.ID] = true
 			}
 		case "tool_result":
-			out = append(out, MsgContent{Type: "tool_result", ToolUseID: c.ToolID, IsError: c.IsError})
+			out = append(out, MsgContent{Type: "tool_result", ToolUseID: c.ToolID, IsError: c.IsError, CacheControl: c.CacheControl})
 		case "thinking":
-			out = append(out, MsgContent{Type: "thinking", Thinking: c.Text})
+			out = append(out, MsgContent{Type: "thinking", Thinking: c.Text, Signature: c.Signature, CacheControl: c.CacheControl})
+		case "redacted_thinking":
+			out = append(out, MsgContent{Type: "redacted_thinking", Data: c.Data, CacheControl: c.CacheControl})
 		}
 	}
 	// Emit visible text that is not already represented by a Content text

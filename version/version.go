@@ -1,10 +1,10 @@
-// Package version exposes the build version of the opencode-go gateway and
-// resolves the latest published GitHub release so the admin panel can report
+// Package version exposes the build version of the opencode-go-dashboard gateway
+// and resolves the latest published GitHub release so the admin panel can report
 // whether an update is available.
 //
 // Version is overridable at build time via ldflags:
 //
-//	go build -ldflags "-X github.com/xb0or/opencode-GO/version.Version=v1.2.3"
+//	go build -ldflags "-X github.com/yeagoo/opencode-go-dashboard/version.Version=v2.0.0"
 package version
 
 import (
@@ -19,10 +19,10 @@ import (
 )
 
 // Version is the current build version. Override at build time via ldflags.
-var Version = "v1.0.5"
+var Version = "v2.0.0-dev"
 
 // Repo is the GitHub "owner/name" identifier of the source repository.
-const Repo = "xb0or/opencode-GO"
+const Repo = "yeagoo/opencode-go-dashboard"
 
 // GitHubURL returns the canonical HTTPS URL of the repository.
 func GitHubURL() string {
@@ -38,9 +38,7 @@ type LatestRelease struct {
 }
 
 // FetchLatestRelease fetches the latest GitHub release for Repo. Results are
-// cached for cacheTTL to stay well within GitHub's unauthenticated rate limit
-// (60 req/h/IP). Network failures return an error; callers should treat them
-// as "no update info available".
+// cached for cacheTTL to stay well within GitHub's unauthenticated rate limit.
 func FetchLatestRelease(ctx context.Context) (LatestRelease, error) {
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
@@ -71,6 +69,7 @@ func fetchLatestRelease(ctx context.Context) (LatestRelease, error) {
 		return LatestRelease{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "opencode-go-dashboard/"+Version)
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
@@ -100,9 +99,7 @@ func fetchLatestRelease(ctx context.Context) (LatestRelease, error) {
 }
 
 // Compare returns -1, 0, or 1 depending on whether semver tag a is less than,
-// equal to, or greater than b. Tags are expected in "vX.Y.Z" form; a leading
-// "v" is optional. When either side fails to parse, comparison falls back to
-// a plain string compare so callers still get a deterministic ordering.
+// equal to, or greater than b.
 func Compare(a, b string) int {
 	an, aok := parseSemver(a)
 	bn, bok := parseSemver(b)
@@ -120,8 +117,6 @@ func Compare(a, b string) int {
 	return 0
 }
 
-// parseSemver splits a "vX.Y.Z" (or "X.Y.Z") tag into three numeric components.
-// Extra pre-release/build metadata after "-" or "+" is ignored.
 func parseSemver(tag string) ([3]int, bool) {
 	var out [3]int
 	s := strings.TrimPrefix(strings.TrimSpace(tag), "v")

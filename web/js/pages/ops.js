@@ -155,6 +155,19 @@ export function useOps(api, showToast, t) {
     return health.value?.pools?.go || {};
   }
 
+  function dbStats() {
+    return health.value?.db || {};
+  }
+
+  function formatBytes(bytes) {
+    const n = numberOrZero(bytes);
+    if (n <= 0) return '0 B';
+    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return Math.round(n) + ' B';
+  }
+
   function healthScore() {
     const s = stats.value || {};
     const p = pool();
@@ -181,6 +194,8 @@ export function useOps(api, showToast, t) {
     formatDuration,
     formatRate,
     pool,
+    dbStats,
+    formatBytes,
     healthScore,
     recentErrors,
     updatedLabel,

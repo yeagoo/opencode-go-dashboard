@@ -6,8 +6,8 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,16 +15,19 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/xb0or/opencode-GO/config"
-	"github.com/xb0or/opencode-GO/modelsync"
-	"github.com/xb0or/opencode-GO/pool"
-	"github.com/xb0or/opencode-GO/store"
-	"github.com/xb0or/opencode-GO/version"
-	"gorm.io/gorm"
+	"github.com/yeagoo/opencode-go-dashboard/api"
+	"github.com/yeagoo/opencode-go-dashboard/config"
+	"github.com/yeagoo/opencode-go-dashboard/modelsync"
+	"github.com/yeagoo/opencode-go-dashboard/pool"
+	"github.com/yeagoo/opencode-go-dashboard/store"
+	"github.com/yeagoo/opencode-go-dashboard/upstream"
+	"github.com/yeagoo/opencode-go-dashboard/version"
 )
 
-// picker is set at startup via MountWithPicker.
-var picker *pool.Picker
+var (
+	picker       *pool.Picker
+	loginLimiter = api.NewSlidingWindowLimiter(time.Minute)
+)
 
 // MountWithPicker attaches the admin API with access to the KEY pool.
 func MountWithPicker(rg *gin.RouterGroup, p *pool.Picker) {
@@ -32,31 +35,7 @@ func MountWithPicker(rg *gin.RouterGroup, p *pool.Picker) {
 	Mount(rg)
 }
 
-// Mount attaches the admin API under the given router group.
-//
-//	POST /admin/login                       {password}           -> {token}
-//	GET  /admin/health                                                pool health
-//	GET  /admin/keys                                                  -> []Key
-//	POST /admin/keys                       {value,label}            -> Key
-//	POST /admin/keys/import-github          import via GitHub login
-//	PATCH /admin/keys/:id                  update key settings
-//	POST /admin/keys/:id/toggle                                      toggle
-//	POST /admin/keys/:id/reset                                        reset cooldown
-//	DELETE /admin/keys/:id
-//	GET  /admin/tokens                                                -> []Token
-//	POST /admin/tokens                      create
-//	DELETE /admin/tokens/:id
-//	GET  /admin/stats                                                   usage summary
-//	GET  /admin/usage                                                   paginated usage logs
-//	GET  /admin/models                                                  model route table
-//	POST /admin/models/sync                                             sync model catalog
-//	POST /admin/models                      add/update route
-//	PATCH /admin/models/:id                 edit route
-//	POST /admin/models/:id/toggle                                      enable/disable route
-//	DELETE /admin/models/:id
-//	GET  /admin/model-mappings                                          model rewrite rules
-//	POST /admin/model-mappings              add/update rule
-//	DELETE /admin/model-mappings/:source    delete rule
+// Mount attaches the admin API under rg (typically "/admin").
 func Mount(rg *gin.RouterGroup) {
 	rg.POST("/login", login)
 
@@ -67,12 +46,13 @@ func Mount(rg *gin.RouterGroup) {
 		authed.GET("/version", versionInfo)
 		authed.GET("/keys", listKeys)
 		authed.POST("/keys", createKey)
-		authed.POST("/keys/import-github", importGithubKeys)
 		authed.PATCH("/keys/:id", updateKey)
 		authed.POST("/keys/:id/toggle", toggleKey)
 		authed.POST("/keys/:id/reset", resetKeyCooldown)
 		authed.GET("/keys/:id/quota", fetchKeyQuota)
+		authed.POST("/keys/quota/refresh-all", refreshAllQuotas)
 		authed.DELETE("/keys/:id", deleteKey)
+		authed.POST("/playground/chat", playgroundChat)
 
 		authed.GET("/tokens", listTokens)
 		authed.POST("/tokens", createTokenAdmin)
@@ -81,6 +61,8 @@ func Mount(rg *gin.RouterGroup) {
 
 		authed.GET("/stats", stats)
 		authed.GET("/usage", listUsageLogs)
+		authed.GET("/usage/:request_id/attempts", getUsageAttempts)
+
 		authed.GET("/models", listModelsAdmin)
 		authed.POST("/models/sync", syncModels)
 		authed.POST("/models/rebuild", rebuildModels)
@@ -88,14 +70,20 @@ func Mount(rg *gin.RouterGroup) {
 		authed.PATCH("/models/:id", updateModel)
 		authed.POST("/models/:id/toggle", toggleModel)
 		authed.DELETE("/models/:id", deleteModel)
+
 		authed.GET("/model-mappings", listModelMappingsAdmin)
 		authed.POST("/model-mappings", upsertModelMapping)
 		authed.DELETE("/model-mappings/*source", deleteModelMapping)
 	}
 }
 
-// login exchanges the admin password for a short-lived JWT.
 func login(c *gin.Context) {
+	limit := config.Get().AdminLoginRateLimit
+	if limit > 0 && !loginLimiter.Allow("ip:"+c.ClientIP(), limit) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many login attempts, please retry later"})
+		return
+	}
+
 	var body struct {
 		Password string `json:"password"`
 	}
@@ -130,7 +118,6 @@ func login(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"token": signed})
 }
 
-// adminAuth validates the admin JWT.
 func adminAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		h := c.GetHeader("Authorization")
@@ -140,8 +127,6 @@ func adminAuth() gin.HandlerFunc {
 		}
 		raw := strings.TrimSpace(h[7:])
 		claims := jwt.MapClaims{}
-		// Strict validation: only HS256 is accepted (rejects HS384, HS512,
-		// RS256, "none", etc.), and iss/aud/exp are all enforced.
 		token, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (any, error) {
 			return []byte(config.Get().JWTSecret), nil
 		},
@@ -151,16 +136,10 @@ func adminAuth() gin.HandlerFunc {
 			jwt.WithExpirationRequired(),
 			jwt.WithIssuedAt(),
 		)
-		if err != nil {
+		if err != nil || !token.Valid {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
 			return
 		}
-		if !token.Valid {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
-			return
-		}
-		// jwt.WithIssuedAt only validates iat if present; enforce that iat
-		// is actually present.
 		if _, ok := claims["iat"]; !ok {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing iat"})
 			return
@@ -173,24 +152,24 @@ func adminAuth() gin.HandlerFunc {
 	}
 }
 
-// --- Pool Health ---
-
 func poolHealth(c *gin.Context) {
-	groups := []string{"go", "ollama"}
-	health := map[string]any{}
-	for _, g := range groups {
-		health[g] = picker.Stats(g)
+	channels := []string{"go", "zen", "ollama"}
+	pools := map[string]any{}
+	for _, ch := range channels {
+		pools[ch] = picker.Stats(ch)
 	}
+	dbStats := store.Stats(c.Request.Context())
+	readyErr := store.CheckReady(c.Request.Context())
+	syncStates, _ := store.LoadSyncStates()
 	c.JSON(http.StatusOK, gin.H{
-		"status": "ok",
-		"pools":  health,
+		"status":      "ok",
+		"ready":       readyErr == nil,
+		"pools":       pools,
+		"db":          dbStats,
+		"sync_states": syncStates,
 	})
 }
 
-// --- Version ---
-
-// versionInfo reports the running build version and, best-effort, the latest
-// published GitHub release so the admin panel can flag available updates.
 func versionInfo(c *gin.Context) {
 	resp := gin.H{
 		"version":    version.Version,
@@ -215,12 +194,33 @@ func versionInfo(c *gin.Context) {
 
 // --- Keys ---
 
-func listKeys(c *gin.Context) {
-	group := c.Query("group")
-	if group == "" {
-		group = "go"
+type keyDTO struct {
+	store.Key
+	Value     string `json:"value"` // masked preview only, backward-compatible JSON key
+	LastQuota any    `json:"last_quota,omitempty"`
+}
+
+func decorateKey(k store.Key) keyDTO {
+	dto := keyDTO{
+		Key:   k,
+		Value: k.ValuePreview,
 	}
-	keys, err := pool.AllByGroup(group)
+	if strings.TrimSpace(k.QuotaSnapshotJSON) == "" {
+		return dto
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(k.QuotaSnapshotJSON), &payload); err == nil && len(payload) > 0 {
+		dto.LastQuota = payload
+	}
+	return dto
+}
+
+func listKeys(c *gin.Context) {
+	ch := strings.TrimSpace(c.Query("channel"))
+	if ch == "" {
+		ch = strings.TrimSpace(c.Query("group"))
+	}
+	keys, err := pool.AllByGroup(ch)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -232,188 +232,244 @@ func listKeys(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": items})
 }
 
-type keyDTO struct {
-	store.Key
-	LastQuota any `json:"last_quota,omitempty"`
-}
-
-func decorateKey(k store.Key) keyDTO {
-	k.Value = maskSecret(k.Value)
-	dto := keyDTO{Key: k}
-	if strings.TrimSpace(k.QuotaSnapshot) == "" {
-		return dto
-	}
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(k.QuotaSnapshot), &payload); err == nil && len(payload) > 0 {
-		dto.LastQuota = payload
-	}
-	return dto
-}
-
 func createKey(c *gin.Context) {
 	var body struct {
-		Value       string `json:"value" binding:"required"`
-		Group       string `json:"group"`
-		Label       string `json:"label"`
-		Weight      int    `json:"weight"`
-		ProxyURL    string `json:"proxy_url"`
-		Cookie      string `json:"cookie"`
-		WorkspaceID string `json:"workspace_id"`
+		Value      string `json:"value" binding:"required"`
+		Channel    string `json:"channel"`
+		Group      string `json:"group"`
+		KeyGroup   string `json:"key_group"`
+		QuotaScope string `json:"quota_scope"`
+		Label      string `json:"label"`
+		Weight     int    `json:"weight"`
+		ProxyURL   string `json:"proxy_url"`
+		PlanTier   string `json:"plan_tier"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	w := body.Weight
-	if w <= 0 {
-		w = 1
+
+	channel := strings.TrimSpace(body.Channel)
+	if channel == "" {
+		channel = strings.TrimSpace(body.Group)
 	}
-	group := strings.TrimSpace(body.Group)
-	if group == "" {
-		group = "go"
+	if channel == "" {
+		channel = "go"
 	}
-	if group != "go" && group != "ollama" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "only go and ollama groups are supported"})
-		return
+	keyGroup := strings.TrimSpace(body.KeyGroup)
+	if keyGroup == "" && body.Group != "" && !strings.EqualFold(strings.TrimSpace(body.Group), channel) {
+		keyGroup = strings.TrimSpace(body.Group)
 	}
-	k := &store.Key{
-		Value:       strings.TrimSpace(body.Value),
-		Group:       group,
-		Label:       body.Label,
-		Enabled:     true,
-		Weight:      w,
-		ProxyURL:    strings.TrimSpace(body.ProxyURL),
-		Cookie:      normalizeKeyCookie(group, body.Cookie),
-		WorkspaceID: normalizeWorkspaceID(body.WorkspaceID),
+
+	proxyURL := strings.TrimSpace(body.ProxyURL)
+	if proxyURL != "" {
+		if _, err := upstream.ValidateProxyURL(proxyURL); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url: " + err.Error()})
+			return
+		}
 	}
-	if err := store.DB().Create(k).Error; err != nil {
+
+	k, err := store.CreateKey(store.CreateKeyInput{
+		Channel:    channel,
+		KeyGroup:   keyGroup,
+		QuotaScope: body.QuotaScope,
+		Value:      body.Value,
+		Label:      body.Label,
+		Weight:     body.Weight,
+		ProxyURL:   proxyURL,
+		PlanTier:   body.PlanTier,
+	})
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, k)
+	c.JSON(http.StatusOK, decorateKey(*k))
 }
 
 func updateKey(c *gin.Context) {
-	var k store.Key
-	if err := store.DB().First(&k, c.Param("id")).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+	id, ok := parseUintParam(c, "id")
+	if !ok {
 		return
 	}
-
 	var body struct {
-		Value       string `json:"value"`
-		Label       string `json:"label"`
-		Weight      *int   `json:"weight"`
-		ProxyURL    string `json:"proxy_url"`
-		Enabled     *bool  `json:"enabled"`
-		Cookie      string `json:"cookie"`
-		WorkspaceID string `json:"workspace_id"`
+		Channel    *string `json:"channel"`
+		Group      *string `json:"group"`
+		KeyGroup   *string `json:"key_group"`
+		QuotaScope *string `json:"quota_scope"`
+		Value      *string `json:"value"`
+		Label      *string `json:"label"`
+		Weight     *int    `json:"weight"`
+		ProxyURL   *string `json:"proxy_url"`
+		Enabled    *bool   `json:"enabled"`
+		PlanTier   *string `json:"plan_tier"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-
-	updates := map[string]any{
-		"label":     body.Label,
-		"proxy_url": strings.TrimSpace(body.ProxyURL),
-	}
-	oldCookie := normalizeKeyCookie(k.Group, k.Cookie)
-	oldWorkspaceID := normalizeWorkspaceID(k.WorkspaceID)
-	nextCookie := oldCookie
-	if cookie := normalizeKeyCookie(k.Group, body.Cookie); cookie != "" {
-		updates["cookie"] = cookie
-		nextCookie = cookie
-	}
-	nextWorkspaceID := normalizeWorkspaceID(body.WorkspaceID)
-	updates["workspace_id"] = nextWorkspaceID
-	if nextCookie != oldCookie || nextWorkspaceID != oldWorkspaceID {
-		updates["quota_snapshot"] = ""
-		updates["quota_updated_at"] = nil
-	}
-	if body.Weight != nil {
-		weight := *body.Weight
-		if weight <= 0 {
-			weight = 1
+	if body.ProxyURL != nil && strings.TrimSpace(*body.ProxyURL) != "" {
+		if _, err := upstream.ValidateProxyURL(*body.ProxyURL); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url: " + err.Error()})
+			return
 		}
-		updates["weight"] = weight
 	}
-	if value := strings.TrimSpace(body.Value); value != "" {
-		updates["value"] = value
+
+	keyGroup := body.KeyGroup
+	if keyGroup == nil && body.Group != nil {
+		g := strings.TrimSpace(*body.Group)
+		if g == "go" || g == "zen" || g == "ollama" {
+			if body.Channel == nil {
+				body.Channel = &g
+			}
+		} else {
+			keyGroup = &g
+		}
 	}
-	if body.Enabled != nil {
-		updates["enabled"] = *body.Enabled
-	}
-	if err := store.DB().Model(&store.Key{}).Where("id = ?", k.ID).Updates(updates).Error; err != nil {
+
+	updated, err := store.UpdateKey(id, store.UpdateKeyInput{
+		Channel:    body.Channel,
+		KeyGroup:   keyGroup,
+		QuotaScope: body.QuotaScope,
+		Value:      body.Value,
+		Label:      body.Label,
+		Enabled:    body.Enabled,
+		Weight:     body.Weight,
+		ProxyURL:   body.ProxyURL,
+		PlanTier:   body.PlanTier,
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	store.DB().First(&k, k.ID)
-	k.Value = maskSecret(k.Value)
-	c.JSON(http.StatusOK, k)
+	c.JSON(http.StatusOK, decorateKey(*updated))
 }
 
 func toggleKey(c *gin.Context) {
-	var k store.Key
-	if err := store.DB().First(&k, c.Param("id")).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+	id, ok := parseUintParam(c, "id")
+	if !ok {
 		return
 	}
-	k.Enabled = !k.Enabled
-	store.DB().Model(&store.Key{}).Where("id = ?", k.ID).Update("enabled", k.Enabled)
-	if !k.Enabled {
-		// also clear cooldown when disabling
-		store.DB().Model(&store.Key{}).Where("id = ?", k.ID).Updates(map[string]any{
-			"fail_count":     0,
-			"cooldown_until": nil,
-		})
+	updated, err := store.ToggleKey(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
 	}
-	c.JSON(http.StatusOK, k)
+	c.JSON(http.StatusOK, decorateKey(*updated))
 }
 
 func resetKeyCooldown(c *gin.Context) {
-	id, _ := strconv.ParseUint(c.Param("id"), 10, 64)
-	picker.ResetCooldown(uint(id))
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	picker.ResetCooldown(id)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "message": "cooldown cleared"})
 }
 
 func deleteKey(c *gin.Context) {
-	store.DB().Delete(&store.Key{}, c.Param("id"))
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := store.DeleteKey(id); err != nil && !errors.Is(err, store.ErrNotFound) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func fetchKeyQuota(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	k, err := store.GetKeyByID(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		return
+	}
+	ctx := c.Request.Context()
+	now := time.Now().UTC()
+
+	var syncRes QuotaSyncResult
+	var syncErr error
+	if k.Channel == "go" && (c.Query("refresh") == "1" || c.Query("refresh") == "true" || isQuotaStale(k.QuotaCheckedAt)) {
+		qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		syncRes, syncErr = RefreshKeyQuotaSingleflight(qCtx, k.ID)
+		cancel()
+		if reloaded, rErr := store.GetKeyByID(k.ID); rErr == nil {
+			k = reloaded
+		}
+	}
+
+	rollingStart := now.Add(-5 * time.Hour)
+	weeklyStart := now.Add(-7 * 24 * time.Hour)
+	monthlyStart := now.Add(-30 * 24 * time.Hour)
+
+	totalStats, _ := store.GetKeyUsageStats(ctx, k.ID, nil)
+	rollingStats, _ := store.GetKeyUsageStats(ctx, k.ID, &rollingStart)
+	weeklyStats, _ := store.GetKeyUsageStats(ctx, k.ID, &weeklyStart)
+	monthlyStats, _ := store.GetKeyUsageStats(ctx, k.ID, &monthlyStart)
+
+	payload := gin.H{
+		"key_id":         k.ID,
+		"channel":        k.Channel,
+		"quota_scope":    k.QuotaScope,
+		"checked_at":     k.QuotaCheckedAt,
+		"stale":          isQuotaStale(k.QuotaCheckedAt),
+		"supported":      k.Channel == "go",
+		"plan_tier":      k.PlanTier,
+		"rolling_pct":    k.RollingPct,
+		"rolling_status": k.RollingStatus,
+		"rolling_reset":  k.RollingResetAt,
+		"weekly_pct":     k.WeeklyPct,
+		"weekly_status":  k.WeeklyStatus,
+		"weekly_reset":   k.WeeklyResetAt,
+		"monthly_pct":    k.MonthlyPct,
+		"monthly_status": k.MonthlyStatus,
+		"monthly_reset":  k.MonthlyResetAt,
+		"quota_error":    k.QuotaError,
+		"local_usage": gin.H{
+			"total":   totalStats,
+			"rolling": rollingStats,
+			"weekly":  weeklyStats,
+			"monthly": monthlyStats,
+		},
+	}
+	if syncRes.Status != "" {
+		payload["sync_status"] = syncRes.Status
+	}
+	if syncErr != nil {
+		payload["sync_error"] = syncErr.Error()
+	}
+	c.JSON(http.StatusOK, payload)
 }
 
 // --- Tokens ---
 
-func listTokens(c *gin.Context) {
-	ts, err := pool.AllTokens()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"data": decorateTokens(ts)})
-}
-
 type tokenDTO struct {
 	store.Token
-	TotalRequests     int64 `json:"total_requests"`
-	TotalInputTokens  int64 `json:"total_input_tokens"`
-	TotalOutputTokens int64 `json:"total_output_tokens"`
-	TotalTokens       int64 `json:"total_tokens"`
-	TodayRequests     int64 `json:"today_requests"`
-	TodayTokens       int64 `json:"today_tokens"`
-	LastHourRequests  int64 `json:"last_hour_requests"`
-	LastHourTokens    int64 `json:"last_hour_tokens"`
+	AllowedGroups     string `json:"allowed_groups"`
+	TotalRequests     int64  `json:"total_requests"`
+	TotalInputTokens  int64  `json:"total_input_tokens"`
+	TotalOutputTokens int64  `json:"total_output_tokens"`
+	TotalTokens       int64  `json:"total_tokens"`
+	TodayRequests     int64  `json:"today_requests"`
+	TodayTokens       int64  `json:"today_tokens"`
+	TodaySpendNano    int64  `json:"today_spend_nano"`
+	LastHourRequests  int64  `json:"last_hour_requests"`
+	LastHourTokens    int64  `json:"last_hour_tokens"`
 }
 
-type tokenUsageAggregate struct {
-	TokenID      uint  `gorm:"column:token_id"`
-	Requests     int64 `gorm:"column:requests"`
-	InputTokens  int64 `gorm:"column:input_tokens"`
-	OutputTokens int64 `gorm:"column:output_tokens"`
-	TotalTokens  int64 `gorm:"column:total_tokens"`
-}
-
-func decorateTokens(tokens []store.Token) []tokenDTO {
+func decorateTokens(ctx context.Context, tokens []store.Token) []tokenDTO {
 	items := make([]tokenDTO, 0, len(tokens))
 	if len(tokens) == 0 {
 		return items
@@ -422,16 +478,20 @@ func decorateTokens(tokens []store.Token) []tokenDTO {
 	for _, tk := range tokens {
 		ids = append(ids, tk.ID)
 	}
-	now := time.Now()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	now := time.Now().UTC()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	lastHour := now.Add(-time.Hour)
 
-	total := tokenUsageAggregates(ids, nil)
-	today := tokenUsageAggregates(ids, &todayStart)
-	lastHourStats := tokenUsageAggregates(ids, &lastHour)
+	total, _ := store.GetTokenUsageAggregates(ctx, ids, nil)
+	today, _ := store.GetTokenUsageAggregates(ctx, ids, &todayStart)
+	lastHourStats, _ := store.GetTokenUsageAggregates(ctx, ids, &lastHour)
 
 	for _, tk := range tokens {
-		dto := tokenDTO{Token: tk}
+		dto := tokenDTO{
+			Token:          tk,
+			AllowedGroups:  store.FormatAllowedChannelsSummary(tk.AllowedChannels),
+			TodaySpendNano: store.TokenDailySpendNano(tk.ID, now),
+		}
 		if s, ok := total[tk.ID]; ok {
 			dto.TotalRequests = s.Requests
 			dto.TotalInputTokens = s.InputTokens
@@ -451,107 +511,159 @@ func decorateTokens(tokens []store.Token) []tokenDTO {
 	return items
 }
 
-func tokenUsageAggregates(tokenIDs []uint, since *time.Time) map[uint]tokenUsageAggregate {
-	out := map[uint]tokenUsageAggregate{}
-	if len(tokenIDs) == 0 {
-		return out
+func listTokens(c *gin.Context) {
+	ts, err := pool.AllTokens()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
 	}
-	q := store.DB().Model(&store.UsageLog{}).Where("token_id IN ?", tokenIDs)
-	if since != nil {
-		q = q.Where("created_at >= ?", *since)
-	}
-	var rows []tokenUsageAggregate
-	q.Select("token_id, count(*) as requests, coalesce(sum(input_tokens),0) as input_tokens, coalesce(sum(output_tokens),0) as output_tokens, coalesce(sum(total_tokens),0) as total_tokens").
-		Group("token_id").
-		Scan(&rows)
-	for _, row := range rows {
-		out[row.TokenID] = row
-	}
-	return out
+	c.JSON(http.StatusOK, gin.H{"data": decorateTokens(c.Request.Context(), ts)})
 }
 
 func createTokenAdmin(c *gin.Context) {
 	var body struct {
-		Name          string     `json:"name"`
-		Description   string     `json:"description"`
-		AllowedGroups string     `json:"allowed_groups"`
-		RateLimit     int        `json:"rate_limit"`
-		MaxRequests   int        `json:"max_requests"`
-		ExpiresAt     *time.Time `json:"expires_at"`
+		Name               string     `json:"name"`
+		Description        string     `json:"description"`
+		AllowedChannels    []string   `json:"allowed_channels"`
+		AllowedGroups      string     `json:"allowed_groups"`
+		AllowedModels      []string   `json:"allowed_models"`
+		AllowPaygFallback  bool       `json:"allow_payg_fallback"`
+		DailyCostLimitNano *int64     `json:"daily_cost_limit_nano"`
+		RateLimit          int        `json:"rate_limit"`
+		MaxRequests        int        `json:"max_requests"`
+		GroupMultiplierBP  *int64     `json:"group_multiplier_bp"`
+		ExpiresAt          *time.Time `json:"expires_at"`
 	}
-	_ = c.ShouldBindJSON(&body)
-	allowedGroups := strings.TrimSpace(body.AllowedGroups)
-	if allowedGroups != "" && allowedGroups != "go" && allowedGroups != "ollama" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "only go and ollama groups are supported"})
+	if err := c.ShouldBindJSON(&body); err != nil && err.Error() != "EOF" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	var opts []pool.TokenOption
-	if body.MaxRequests > 0 {
-		opts = append(opts, pool.WithMaxRequests(body.MaxRequests))
+
+	channels := body.AllowedChannels
+	if len(channels) == 0 && strings.TrimSpace(body.AllowedGroups) != "" {
+		for _, g := range strings.Split(body.AllowedGroups, ",") {
+			g = strings.TrimSpace(g)
+			if g != "" {
+				channels = append(channels, g)
+			}
+		}
 	}
-	if body.Description != "" {
-		opts = append(opts, pool.WithDescription(body.Description))
+	for _, ch := range channels {
+		if _, err := store.NormalizeChannel(ch); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 	}
-	t, err := pool.CreateToken(body.Name, allowedGroups, body.RateLimit, body.ExpiresAt, opts...)
+
+	tk, rawPlain, err := store.CreateToken(store.CreateTokenInput{
+		Name:               body.Name,
+		Description:        body.Description,
+		AllowedChannels:    channels,
+		AllowedModels:      body.AllowedModels,
+		AllowPaygFallback:  body.AllowPaygFallback,
+		DailyCostLimitNano: body.DailyCostLimitNano,
+		RateLimitRPM:       body.RateLimit,
+		MaxRequests:        body.MaxRequests,
+		GroupMultiplierBP:  body.GroupMultiplierBP,
+		ExpiresAt:          body.ExpiresAt,
+	})
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, t)
+	// Plaintext token is returned STRICTLY once upon creation.
+	c.JSON(http.StatusOK, gin.H{
+		"id":                    tk.ID,
+		"token":                 rawPlain,
+		"token_preview":         tk.TokenPreview,
+		"name":                  tk.Name,
+		"description":           tk.Description,
+		"enabled":               tk.Enabled,
+		"allowed_channels":      tk.AllowedChannels,
+		"allowed_groups":        store.FormatAllowedChannelsSummary(tk.AllowedChannels),
+		"allowed_models":        tk.AllowedModels,
+		"allow_payg_fallback":   tk.AllowPaygFallback,
+		"daily_cost_limit_nano": tk.DailyCostLimitNano,
+		"rate_limit":            tk.RateLimitRPM,
+		"max_requests":          tk.MaxRequests,
+		"requests_used":         tk.RequestsUsed,
+		"group_multiplier_bp":   tk.GroupMultiplierBP,
+		"expires_at":            tk.ExpiresAt,
+		"created_at":            tk.CreatedAt,
+		"updated_at":            tk.UpdatedAt,
+	})
 }
 
 func updateToken(c *gin.Context) {
-	var tk store.Token
-	if err := store.DB().First(&tk, c.Param("id")).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+	id, ok := parseUintParam(c, "id")
+	if !ok {
 		return
 	}
-
 	var body struct {
-		Name        *string    `json:"name"`
-		Description *string    `json:"description"`
-		RateLimit   *int       `json:"rate_limit"`
-		MaxRequests *int       `json:"max_requests"`
-		Enabled     *bool      `json:"enabled"`
-		ExpiresAt   *time.Time `json:"expires_at"`
+		Name               *string    `json:"name"`
+		Description        *string    `json:"description"`
+		AllowedChannels    *[]string  `json:"allowed_channels"`
+		AllowedModels      *[]string  `json:"allowed_models"`
+		AllowPaygFallback  *bool      `json:"allow_payg_fallback"`
+		DailyCostLimitNano *int64     `json:"daily_cost_limit_nano"`
+		ClearDailyCost     bool       `json:"clear_daily_cost"`
+		RateLimit          *int       `json:"rate_limit"`
+		MaxRequests        *int       `json:"max_requests"`
+		GroupMultiplierBP  *int64     `json:"group_multiplier_bp"`
+		ClearMultiplierBP  bool       `json:"clear_multiplier_bp"`
+		Enabled            *bool      `json:"enabled"`
+		ExpiresAt          *time.Time `json:"expires_at"`
+		ClearExpiresAt     bool       `json:"clear_expires_at"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-
-	updates := map[string]any{}
-	if body.Name != nil {
-		updates["name"] = *body.Name
-	}
-	if body.Description != nil {
-		updates["description"] = *body.Description
-	}
-	if body.RateLimit != nil {
-		updates["rate_limit"] = *body.RateLimit
-	}
-	if body.MaxRequests != nil {
-		updates["max_requests"] = *body.MaxRequests
-	}
-	if body.Enabled != nil {
-		updates["enabled"] = *body.Enabled
-	}
-	if body.ExpiresAt != nil {
-		updates["expires_at"] = *body.ExpiresAt
-	}
-
-	if len(updates) > 0 {
-		if err := store.DB().Model(&store.Token{}).Where("id = ?", tk.ID).Updates(updates).Error; err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
+	if body.AllowedChannels != nil {
+		for _, ch := range *body.AllowedChannels {
+			if _, err := store.NormalizeChannel(ch); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
 		}
 	}
-	store.DB().First(&tk, tk.ID)
-	c.JSON(http.StatusOK, tk)
+
+	updated, err := store.UpdateToken(id, store.UpdateTokenInput{
+		Name:               body.Name,
+		Description:        body.Description,
+		Enabled:            body.Enabled,
+		AllowedChannels:    body.AllowedChannels,
+		AllowedModels:      body.AllowedModels,
+		AllowPaygFallback:  body.AllowPaygFallback,
+		DailyCostLimitNano: body.DailyCostLimitNano,
+		ClearDailyCost:     body.ClearDailyCost,
+		RateLimitRPM:       body.RateLimit,
+		MaxRequests:        body.MaxRequests,
+		GroupMultiplierBP:  body.GroupMultiplierBP,
+		ClearMultiplierBP:  body.ClearMultiplierBP,
+		ExpiresAt:          body.ExpiresAt,
+		ClearExpiresAt:     body.ClearExpiresAt,
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, updated)
 }
 
 func deleteToken(c *gin.Context) {
-	store.DB().Delete(&store.Token{}, c.Param("id"))
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := store.DeleteToken(id); err != nil && !errors.Is(err, store.ErrNotFound) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -628,34 +740,26 @@ func upsertModel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "id and protocol are required"})
 		return
 	}
-	upstream := config.UpstreamGo
+	u := config.UpstreamGo
 	if body.Upstream != nil {
-		upstream = *body.Upstream
+		u = *body.Upstream
 	}
-	if upstream != config.UpstreamGo && upstream != config.UpstreamOllama {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "only go and ollama upstreams are supported"})
+	if !config.IsValidUpstream(u) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unknown upstream %q (valid: go, zen, ollama)", u)})
 		return
 	}
 	if body.Group == "" {
-		if upstream == config.UpstreamOllama {
-			body.Group = "ollama"
-		} else {
-			body.Group = "go"
-		}
+		body.Group = string(u)
 	}
 	route := config.ModelRoute{
-		ID:       strings.TrimSpace(body.ID),
-		Upstream: upstream,
+		ID:       body.ID,
+		Upstream: u,
 		Protocol: *body.Protocol,
 		Group:    body.Group,
 		Status:   config.ModelStatusPtr(config.ModelStatusEnabled),
 	}
 	changed := []string{"protocol", "group"}
 	if body.Upstream != nil {
-		if !config.IsValidUpstream(*body.Upstream) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unknown upstream %q (valid: go, ollama)", *body.Upstream)})
-			return
-		}
 		changed = append(changed, "upstream")
 	}
 	if body.Upstreams != nil {
@@ -664,64 +768,35 @@ func upsertModel(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		// If upstream was also set, ensure it's in the upstreams list.
-		if body.Upstream != nil {
-			found := false
-			for _, u := range normalized {
-				if u == *body.Upstream {
-					found = true
-					break
-				}
-			}
-			if !found {
-				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream %q must be included in upstreams", *body.Upstream)})
-				return
-			}
+		if body.Upstream != nil && !containsUpstream(normalized, *body.Upstream) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream %q must be included in upstreams", *body.Upstream)})
+			return
 		}
 		route.Upstreams = normalized
 		changed = append(changed, "upstreams")
 	}
 	if body.UpstreamGroups != nil {
-		groups := *body.UpstreamGroups
-		_, err := config.ValidateAndNormalizeUpstreams(route.Upstreams, groups)
-		if err != nil {
+		if _, err := config.ValidateAndNormalizeUpstreams(route.Upstreams, *body.UpstreamGroups); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		// Ensure every group key appears in upstreams.
-		for k := range groups {
-			found := false
-			for _, u := range route.Upstreams {
-				if u == k {
-					found = true
-					break
-				}
-			}
-			if !found {
+		for k := range *body.UpstreamGroups {
+			if !containsUpstream(route.Upstreams, k) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream_groups key %q must appear in upstreams", k)})
 				return
 			}
 		}
-		route.UpstreamGroups = groups
+		route.UpstreamGroups = *body.UpstreamGroups
 		changed = append(changed, "upstream_groups")
 	}
 	if body.Targets != nil {
-		targets := *body.Targets
-		// Validate that every target key appears in upstreams.
-		for k := range targets {
-			found := false
-			for _, u := range route.Upstreams {
-				if u == k {
-					found = true
-					break
-				}
-			}
-			if !found {
+		for k := range *body.Targets {
+			if !containsUpstream(route.Upstreams, k) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("targets key %q must appear in upstreams", k)})
 				return
 			}
 		}
-		route.Targets = targets
+		route.Targets = *body.Targets
 		changed = append(changed, "targets")
 	}
 	if body.Name != nil {
@@ -770,12 +845,12 @@ func updateModel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "id is required"})
 		return
 	}
-	var row store.ModelRouteRow
-	if err := store.DB().First(&row, "id = ?", id).Error; err != nil {
+	row, err := store.GetModelRouteByID(id)
+	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}
-	route := store.ModelRouteFromRow(row)
+	route := store.ModelRouteFromRow(*row)
 
 	var body struct {
 		Name           *string                                    `json:"name"`
@@ -796,14 +871,14 @@ func updateModel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	changed := []string{}
+	var changed []string
 	if body.Name != nil {
 		route.Name = strings.TrimSpace(*body.Name)
 		changed = append(changed, "name")
 	}
 	if body.Upstream != nil {
 		if !config.IsValidUpstream(*body.Upstream) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unknown upstream %q (valid: go, ollama)", *body.Upstream)})
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unknown upstream %q (valid: go, zen, ollama)", *body.Upstream)})
 			return
 		}
 		route.Upstream = *body.Upstream
@@ -815,64 +890,35 @@ func updateModel(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		// If upstream was also set, ensure it's in the upstreams list.
-		if body.Upstream != nil {
-			found := false
-			for _, u := range normalized {
-				if u == *body.Upstream {
-					found = true
-					break
-				}
-			}
-			if !found {
-				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream %q must be included in upstreams", *body.Upstream)})
-				return
-			}
+		if body.Upstream != nil && !containsUpstream(normalized, *body.Upstream) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream %q must be included in upstreams", *body.Upstream)})
+			return
 		}
 		route.Upstreams = normalized
 		changed = append(changed, "upstreams")
 	}
 	if body.UpstreamGroups != nil {
-		groups := *body.UpstreamGroups
-		// Validate group keys against the (possibly normalized) upstreams.
-		_, err := config.ValidateAndNormalizeUpstreams(route.Upstreams, groups)
-		if err != nil {
+		if _, err := config.ValidateAndNormalizeUpstreams(route.Upstreams, *body.UpstreamGroups); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		// Ensure every group key appears in upstreams.
-		for k := range groups {
-			found := false
-			for _, u := range route.Upstreams {
-				if u == k {
-					found = true
-					break
-				}
-			}
-			if !found {
+		for k := range *body.UpstreamGroups {
+			if !containsUpstream(route.Upstreams, k) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream_groups key %q must appear in upstreams", k)})
 				return
 			}
 		}
-		route.UpstreamGroups = groups
+		route.UpstreamGroups = *body.UpstreamGroups
 		changed = append(changed, "upstream_groups")
 	}
 	if body.Targets != nil {
-		targets := *body.Targets
-		for k := range targets {
-			found := false
-			for _, u := range route.Upstreams {
-				if u == k {
-					found = true
-					break
-				}
-			}
-			if !found {
+		for k := range *body.Targets {
+			if !containsUpstream(route.Upstreams, k) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("targets key %q must appear in upstreams", k)})
 				return
 			}
 		}
-		route.Targets = targets
+		route.Targets = *body.Targets
 		changed = append(changed, "targets")
 	}
 	if body.Protocol != nil {
@@ -890,6 +936,15 @@ func updateModel(c *gin.Context) {
 			return
 		}
 		route.Group = group
+		if route.Targets != nil {
+			if tgt, ok := route.Targets[route.Upstream]; ok {
+				tgt.Group = group
+				route.Targets[route.Upstream] = tgt
+			}
+		}
+		if route.UpstreamGroups != nil {
+			route.UpstreamGroups[route.Upstream] = group
+		}
 		changed = append(changed, "group")
 	}
 	if body.ContextLen != nil {
@@ -928,12 +983,12 @@ func updateModel(c *gin.Context) {
 
 func toggleModel(c *gin.Context) {
 	id := strings.TrimSpace(c.Param("id"))
-	var row store.ModelRouteRow
-	if err := store.DB().First(&row, "id = ?", id).Error; err != nil {
+	row, err := store.GetModelRouteByID(id)
+	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}
-	route := store.ModelRouteFromRow(row)
+	route := store.ModelRouteFromRow(*row)
 	if route.IsEnabled() {
 		route.Status = config.ModelStatusPtr(config.ModelStatusDisabled)
 	} else {
@@ -956,18 +1011,28 @@ func toggleModel(c *gin.Context) {
 func deleteModel(c *gin.Context) {
 	id := c.Param("id")
 	config.RemoveModel(id)
-	store.DeleteModelRoute(id)
+	_ = store.DeleteModelRoute(id)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 func mergeModelCustomizedFields(id string, current []string, extra ...string) []string {
 	fields := append([]string{}, current...)
-	var row store.ModelRouteRow
-	if id != "" && store.DB().First(&row, "id = ?", id).Error == nil {
-		fields = append(fields, store.ModelRouteFromRow(row).CustomizedFields...)
+	if id != "" {
+		if row, err := store.GetModelRouteByID(id); err == nil {
+			fields = append(fields, store.ModelRouteFromRow(*row).CustomizedFields...)
+		}
 	}
 	fields = append(fields, extra...)
 	return config.NormalizeCustomizedFields(fields)
+}
+
+func containsUpstream(slice []config.Upstream, target config.Upstream) bool {
+	for _, u := range slice {
+		if u == target {
+			return true
+		}
+	}
+	return false
 }
 
 // --- Model Mappings ---
@@ -1012,332 +1077,19 @@ func deleteModelMapping(c *gin.Context) {
 		return
 	}
 	config.RemoveModelMapping(source)
-	store.DeleteModelMapping(source)
+	_ = store.DeleteModelMapping(source)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-// --- Stats ---
+// --- Stats & Usage ---
 
 func stats(c *gin.Context) {
-	now := time.Now()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	lastMinute := now.Add(-time.Minute)
-	lastHour := now.Add(-time.Hour)
-	last24h := now.Add(-24 * time.Hour)
-
-	var totalCalls int64
-	store.DB().Model(&store.UsageLog{}).Count(&totalCalls)
-
-	var todayCalls int64
-	store.DB().Model(&store.UsageLog{}).Where("created_at >= ?", todayStart).Count(&todayCalls)
-
-	var lastHourCalls int64
-	store.DB().Model(&store.UsageLog{}).Where("created_at >= ?", lastHour).Count(&lastHourCalls)
-
-	var rpm int64
-	store.DB().Model(&store.UsageLog{}).Where("created_at >= ?", lastMinute).Count(&rpm)
-
-	var tpm int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(total_tokens),0)").
-		Where("created_at >= ?", lastMinute).
-		Scan(&tpm)
-
-	var successCalls int64
-	store.DB().Model(&store.UsageLog{}).Where("status_code < ?", http.StatusBadRequest).Count(&successCalls)
-
-	var errorCalls int64
-	store.DB().Model(&store.UsageLog{}).Where("status_code >= ?", http.StatusBadRequest).Count(&errorCalls)
-
-	type bucket struct {
-		StatusCode int   `json:"status_code"`
-		Cnt        int64 `json:"count"`
-	}
-	var byStatus []bucket
-	store.DB().Model(&store.UsageLog{}).
-		Select("status_code, count(*) as count").
-		Group("status_code").
-		Scan(&byStatus)
-
-	var byModel []struct {
-		Model string `json:"model"`
-		Cnt   int64  `json:"count"`
-	}
-	store.DB().Model(&store.UsageLog{}).
-		Select("model, count(*) as count").
-		Group("model").
-		Order("count desc").
-		Scan(&byModel)
-
-	var byProtocol []struct {
-		Protocol string `json:"protocol"`
-		Cnt      int64  `json:"count"`
-	}
-	store.DB().Model(&store.UsageLog{}).
-		Select("protocol, count(*) as count").
-		Group("protocol").
-		Scan(&byProtocol)
-
-	var avgDuration float64
-	store.DB().Model(&store.UsageLog{}).Select("coalesce(avg(duration_ms),0)").Scan(&avgDuration)
-
-	var todayInputTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(input_tokens),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayInputTokens)
-
-	var todayOutputTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(output_tokens),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayOutputTokens)
-
-	var todayReasoningTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(reasoning_tokens),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayReasoningTokens)
-
-	var todayCacheTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(cache_tokens),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayCacheTokens)
-
-	var todayCacheReadTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(cache_read_tokens),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayCacheReadTokens)
-
-	var todayCacheCreationTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(cache_creation_tokens),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayCacheCreationTokens)
-
-	var todayTotalTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(total_tokens),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayTotalTokens)
-
-	var totalInputTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(input_tokens),0)").
-		Scan(&totalInputTokens)
-
-	var totalOutputTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(output_tokens),0)").
-		Scan(&totalOutputTokens)
-
-	var totalReasoningTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(reasoning_tokens),0)").
-		Scan(&totalReasoningTokens)
-
-	var totalCacheTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(cache_tokens),0)").
-		Scan(&totalCacheTokens)
-
-	var totalCacheReadTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(cache_read_tokens),0)").
-		Scan(&totalCacheReadTokens)
-
-	var totalCacheCreationTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(cache_creation_tokens),0)").
-		Scan(&totalCacheCreationTokens)
-
-	var totalTokens int64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(total_tokens),0)").
-		Scan(&totalTokens)
-
-	var todayTotalCost float64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(total_cost),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayTotalCost)
-
-	var todayActualCost float64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(case when actual_cost > 0 then actual_cost else total_cost * case when group_multiplier > 0 then group_multiplier else 1 end end),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayActualCost)
-
-	var todayAccountCost float64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(case when account_cost > 0 then account_cost else case when actual_cost > 0 then actual_cost else total_cost * case when group_multiplier > 0 then group_multiplier else 1 end end end),0)").
-		Where("created_at >= ?", todayStart).
-		Scan(&todayAccountCost)
-
-	var totalCost float64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(total_cost),0)").
-		Scan(&totalCost)
-
-	var totalActualCost float64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(case when actual_cost > 0 then actual_cost else total_cost * case when group_multiplier > 0 then group_multiplier else 1 end end),0)").
-		Scan(&totalActualCost)
-
-	var totalAccountCost float64
-	store.DB().Model(&store.UsageLog{}).
-		Select("coalesce(sum(case when account_cost > 0 then account_cost else case when actual_cost > 0 then actual_cost else total_cost * case when group_multiplier > 0 then group_multiplier else 1 end end end),0)").
-		Scan(&totalAccountCost)
-
-	var durations []int64
-	store.DB().Model(&store.UsageLog{}).Where("duration_ms > 0").Order("duration_ms asc").Limit(10000).Pluck("duration_ms", &durations)
-	p50Duration := percentileDuration(durations, 0.50)
-	p95Duration := percentileDuration(durations, 0.95)
-	p99Duration := percentileDuration(durations, 0.99)
-
-	type timelineBucket struct {
-		Bucket      string  `json:"bucket"`
-		Total       int64   `json:"total"`
-		Success     int64   `json:"success"`
-		Errors      int64   `json:"errors"`
-		AvgDuration float64 `json:"avg_duration_ms"`
-	}
-	var timeline []timelineBucket
-	store.DB().Model(&store.UsageLog{}).
-		Select("strftime('%Y-%m-%d %H:00', created_at) as bucket, count(*) as total, sum(case when status_code < 400 then 1 else 0 end) as success, sum(case when status_code >= 400 then 1 else 0 end) as errors, coalesce(avg(duration_ms),0) as avg_duration").
-		Where("created_at >= ?", last24h).
-		Group("bucket").
-		Order("bucket asc").
-		Scan(&timeline)
-
-	type latencyBucket struct {
-		Range string `json:"range"`
-		Count int64  `json:"count"`
-	}
-	latencyBuckets := []latencyBucket{
-		{Range: "<250ms", Count: countLatencyRange(0, 249)},
-		{Range: "250-500ms", Count: countLatencyRange(250, 500)},
-		{Range: "500ms-1s", Count: countLatencyRange(501, 1000)},
-		{Range: "1-3s", Count: countLatencyRange(1001, 3000)},
-		{Range: ">3s", Count: countLatencyRange(3001, 0)},
-	}
-
-	var keys int64
-	store.DB().Model(&store.Key{}).Count(&keys)
-	var enabledKeys int64
-	store.DB().Model(&store.Key{}).Where("enabled = ?", true).Count(&enabledKeys)
-	var tokens int64
-	store.DB().Model(&store.Token{}).Count(&tokens)
-	var enabledTokens int64
-	store.DB().Model(&store.Token{}).Where("enabled = ?", true).Count(&enabledTokens)
-
-	// Recent logs
-	var recent []store.UsageLog
-	store.DB().Order("id desc").Limit(50).Find(&recent)
-
-	c.JSON(http.StatusOK, gin.H{
-		"total_calls":                 totalCalls,
-		"today_calls":                 todayCalls,
-		"last_hour_calls":             lastHourCalls,
-		"success_calls":               successCalls,
-		"error_calls":                 errorCalls,
-		"success_rate":                ratio(successCalls, totalCalls),
-		"error_rate":                  ratio(errorCalls, totalCalls),
-		"rpm":                         rpm,
-		"tpm":                         tpm,
-		"qps":                         float64(rpm) / 60,
-		"by_status":                   byStatus,
-		"by_model":                    byModel,
-		"by_protocol":                 byProtocol,
-		"avg_duration_ms":             avgDuration,
-		"p50_duration_ms":             p50Duration,
-		"p95_duration_ms":             p95Duration,
-		"p99_duration_ms":             p99Duration,
-		"timeline":                    timeline,
-		"latency_buckets":             latencyBuckets,
-		"keys":                        keys,
-		"enabled_keys":                enabledKeys,
-		"tokens":                      tokens,
-		"enabled_tokens":              enabledTokens,
-		"today_input_tokens":          todayInputTokens,
-		"today_output_tokens":         todayOutputTokens,
-		"today_reasoning_tokens":      todayReasoningTokens,
-		"today_cache_tokens":          todayCacheTokens,
-		"today_cache_read_tokens":     todayCacheReadTokens,
-		"today_cache_creation_tokens": todayCacheCreationTokens,
-		"today_total_tokens":          todayTotalTokens,
-		"total_input_tokens":          totalInputTokens,
-		"total_output_tokens":         totalOutputTokens,
-		"total_reasoning_tokens":      totalReasoningTokens,
-		"total_cache_tokens":          totalCacheTokens,
-		"total_cache_read_tokens":     totalCacheReadTokens,
-		"total_cache_creation_tokens": totalCacheCreationTokens,
-		"total_tokens":                totalTokens,
-		"today_total_cost":            todayTotalCost,
-		"today_actual_cost":           todayActualCost,
-		"today_account_cost":          todayAccountCost,
-		"total_cost":                  totalCost,
-		"total_actual_cost":           totalActualCost,
-		"total_account_cost":          totalAccountCost,
-		"recent":                      recent,
-	})
-}
-
-func listUsageLogs(c *gin.Context) {
-	page := queryInt(c, "page", 1)
-	if page < 1 {
-		page = 1
-	}
-	pageSize := queryInt(c, "page_size", 25)
-	if pageSize < 1 {
-		pageSize = 25
-	}
-	if pageSize > 200 {
-		pageSize = 200
-	}
-
-	q := usageLogQuery(c)
-
-	var total int64
-	if err := q.Model(&store.UsageLog{}).Count(&total).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	sortBy := c.DefaultQuery("sort_by", "created_at")
-	sortOrder := strings.ToLower(c.DefaultQuery("sort_order", "desc"))
-	if sortOrder != "asc" {
-		sortOrder = "desc"
-	}
-	switch sortBy {
-	case "created_at", "duration_ms", "status_code", "model", "protocol":
-	default:
-		sortBy = "created_at"
-	}
-
-	var items []store.UsageLog
-	err := q.Order(sortBy + " " + sortOrder).
-		Offset((page - 1) * pageSize).
-		Limit(pageSize).
-		Find(&items).Error
+	ds, err := store.GetDashboardStats(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	decorated := make([]usageLogDTO, 0, len(items))
-	for _, item := range items {
-		decorated = append(decorated, decorateUsageLog(item))
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"items":     decorated,
-		"total":     total,
-		"page":      page,
-		"page_size": pageSize,
-		"summary":   usageLogSummary(c),
-	})
+	c.JSON(http.StatusOK, ds)
 }
 
 type usageLogDTO struct {
@@ -1345,173 +1097,71 @@ type usageLogDTO struct {
 	ModelName string `json:"model_name"`
 }
 
-func decorateUsageLog(row store.UsageLog) usageLogDTO {
-	if row.BillingMode == "" {
-		row.BillingMode = "token"
+func listUsageLogs(c *gin.Context) {
+	filter := store.UsageFilter{
+		Model:         c.Query("model"),
+		Protocol:      c.Query("protocol"),
+		Channel:       c.Query("channel"),
+		Token:         c.Query("token"),
+		Group:         c.Query("group"),
+		Status:        c.Query("status"),
+		OutcomeStatus: c.Query("outcome_status"),
+		BillingMode:   c.Query("billing_mode"),
+		SessionIDHash: c.Query("session_id_hash"),
+		Stream:        c.Query("stream"),
+		QueryText:     c.Query("q"),
+		Start:         parseQueryTime(c.Query("start")),
+		End:           parseQueryTime(c.Query("end")),
+		Page:          queryInt(c, "page", 1),
+		PageSize:      queryInt(c, "page_size", 25),
+		SortBy:        c.DefaultQuery("sort_by", "created_at"),
+		SortOrder:     c.DefaultQuery("sort_order", "desc"),
 	}
-	route, ok := config.LookupModel(row.Model)
-	if ok {
-		if row.Group == "" {
-			row.Group = route.Group
+	res, err := store.QueryUsageLogs(c.Request.Context(), filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	decorated := make([]usageLogDTO, 0, len(res.Items))
+	for _, item := range res.Items {
+		name := item.Model
+		if route, ok := config.LookupModel(item.Model); ok && route.Name != "" {
+			name = route.Name
 		}
-		if row.InputUnitPrice == 0 {
-			row.InputUnitPrice = adminPriceField(route.Pricing, "prompt")
-		}
-		if row.OutputUnitPrice == 0 {
-			row.OutputUnitPrice = adminPriceField(route.Pricing, "completion")
-		}
-		if row.CacheReadUnitPrice == 0 {
-			row.CacheReadUnitPrice = adminPriceField(route.Pricing, "input_cache_read", "cache_read", "prompt_cache_read")
-		}
-		if row.CacheWriteUnitPrice == 0 {
-			row.CacheWriteUnitPrice = adminPriceField(route.Pricing, "input_cache_write", "cache_write", "prompt_cache_write", "input_cache_creation")
-		}
+		decorated = append(decorated, usageLogDTO{UsageLog: item, ModelName: name})
 	}
-	if row.GroupMultiplier <= 0 {
-		row.GroupMultiplier = config.GroupMultiplier(row.Group)
-	}
-	if row.CacheReadTokens == 0 && row.CacheTokens > 0 && row.CacheCreationTokens == 0 {
-		row.CacheReadTokens = row.CacheTokens
-	}
-	if row.ActualCost == 0 && row.TotalCost > 0 {
-		row.ActualCost = row.TotalCost * row.GroupMultiplier
-		row.AccountCost = row.ActualCost
-	}
-	modelName := row.Model
-	if ok && route.Name != "" {
-		modelName = route.Name
-	}
-	return usageLogDTO{UsageLog: row, ModelName: modelName}
+	c.JSON(http.StatusOK, gin.H{
+		"items":     decorated,
+		"total":     res.Total,
+		"page":      res.Page,
+		"page_size": res.PageSize,
+		"summary":   res.Summary,
+	})
 }
 
-func usageLogSummary(c *gin.Context) gin.H {
-	q := usageLogQuery(c)
-	if strings.TrimSpace(c.Query("start")) == "" && strings.TrimSpace(c.Query("end")) == "" {
-		now := time.Now()
-		todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-		q = q.Where("created_at >= ?", todayStart)
+func getUsageAttempts(c *gin.Context) {
+	reqID := strings.TrimSpace(c.Param("request_id"))
+	if reqID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "request_id is required"})
+		return
 	}
-
-	var totalCalls int64
-	q.Count(&totalCalls)
-	var successCalls int64
-	usageLogQueryForSummary(c).Where("status_code < ?", http.StatusBadRequest).Count(&successCalls)
-	var errorCalls int64
-	usageLogQueryForSummary(c).Where("status_code >= ?", http.StatusBadRequest).Count(&errorCalls)
-
-	type sums struct {
-		InputTokens         int64   `gorm:"column:input_tokens"`
-		OutputTokens        int64   `gorm:"column:output_tokens"`
-		ReasoningTokens     int64   `gorm:"column:reasoning_tokens"`
-		CacheReadTokens     int64   `gorm:"column:cache_read_tokens"`
-		CacheCreationTokens int64   `gorm:"column:cache_creation_tokens"`
-		TotalTokens         int64   `gorm:"column:total_tokens"`
-		TotalCost           float64 `gorm:"column:total_cost"`
-		ActualCost          float64 `gorm:"column:actual_cost"`
-		AccountCost         float64 `gorm:"column:account_cost"`
-		AvgDurationMs       float64 `gorm:"column:avg_duration_ms"`
+	attempts, err := store.GetUsageLogAttempts(c.Request.Context(), reqID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
 	}
-	var s sums
-	usageLogQueryForSummary(c).
-		Select("coalesce(sum(input_tokens),0) as input_tokens, coalesce(sum(output_tokens),0) as output_tokens, coalesce(sum(reasoning_tokens),0) as reasoning_tokens, coalesce(sum(cache_read_tokens),0) as cache_read_tokens, coalesce(sum(cache_creation_tokens),0) as cache_creation_tokens, coalesce(sum(total_tokens),0) as total_tokens, coalesce(sum(total_cost),0) as total_cost, coalesce(sum(case when actual_cost > 0 then actual_cost else total_cost * case when group_multiplier > 0 then group_multiplier else 1 end end),0) as actual_cost, coalesce(sum(case when account_cost > 0 then account_cost else case when actual_cost > 0 then actual_cost else total_cost * case when group_multiplier > 0 then group_multiplier else 1 end end end),0) as account_cost, coalesce(avg(duration_ms),0) as avg_duration_ms").
-		Scan(&s)
-
-	lastMinute := time.Now().Add(-time.Minute)
-	var rpm int64
-	usageLogQueryForSummary(c).Where("created_at >= ?", lastMinute).Count(&rpm)
-	var tpm int64
-	usageLogQueryForSummary(c).Where("created_at >= ?", lastMinute).
-		Select("coalesce(sum(total_tokens),0)").
-		Scan(&tpm)
-
-	return gin.H{
-		"total_calls":           totalCalls,
-		"success_calls":         successCalls,
-		"error_calls":           errorCalls,
-		"rpm":                   rpm,
-		"tpm":                   tpm,
-		"avg_duration_ms":       s.AvgDurationMs,
-		"input_tokens":          s.InputTokens,
-		"output_tokens":         s.OutputTokens,
-		"reasoning_tokens":      s.ReasoningTokens,
-		"cache_read_tokens":     s.CacheReadTokens,
-		"cache_creation_tokens": s.CacheCreationTokens,
-		"cache_tokens":          s.CacheReadTokens,
-		"total_tokens":          s.TotalTokens,
-		"total_cost":            s.TotalCost,
-		"actual_cost":           s.ActualCost,
-		"account_cost":          s.AccountCost,
-	}
+	c.JSON(http.StatusOK, gin.H{"data": attempts})
 }
 
-func usageLogQueryForSummary(c *gin.Context) *gorm.DB {
-	q := usageLogQuery(c)
-	if strings.TrimSpace(c.Query("start")) == "" && strings.TrimSpace(c.Query("end")) == "" {
-		now := time.Now()
-		todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-		q = q.Where("created_at >= ?", todayStart)
-	}
-	return q
-}
+// --- Helpers ---
 
-func adminPriceField(pricing map[string]string, keys ...string) float64 {
-	for _, key := range keys {
-		raw := strings.TrimSpace(pricing[key])
-		if raw == "" {
-			continue
-		}
-		v, err := strconv.ParseFloat(raw, 64)
-		if err == nil && v >= 0 {
-			return v
-		}
+func parseUintParam(c *gin.Context, name string) (uint, bool) {
+	v, err := strconv.ParseUint(strings.TrimSpace(c.Param(name)), 10, 64)
+	if err != nil || v == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid " + name})
+		return 0, false
 	}
-	return 0
-}
-
-func usageLogQuery(c *gin.Context) *gorm.DB {
-	q := store.DB().Model(&store.UsageLog{})
-	if model := strings.TrimSpace(c.Query("model")); model != "" {
-		q = q.Where("model = ?", model)
-	}
-	if protocol := strings.TrimSpace(c.Query("protocol")); protocol != "" {
-		q = q.Where("protocol = ?", protocol)
-	}
-	if token := strings.TrimSpace(c.Query("token")); token != "" {
-		q = q.Where("token_name = ?", token)
-	}
-	if group := strings.TrimSpace(c.Query("group")); group != "" {
-		q = q.Where("`group` = ?", group)
-	}
-	if status := strings.TrimSpace(c.Query("status")); status != "" {
-		switch status {
-		case "success":
-			q = q.Where("status_code < ?", http.StatusBadRequest)
-		case "error":
-			q = q.Where("status_code >= ?", http.StatusBadRequest)
-		default:
-			if code, err := strconv.Atoi(status); err == nil {
-				q = q.Where("status_code = ?", code)
-			}
-		}
-	}
-	if stream := strings.TrimSpace(c.Query("stream")); stream != "" {
-		if stream == "true" || stream == "1" {
-			q = q.Where("stream = ?", true)
-		} else if stream == "false" || stream == "0" {
-			q = q.Where("stream = ?", false)
-		}
-	}
-	if qText := strings.TrimSpace(c.Query("q")); qText != "" {
-		like := "%" + qText + "%"
-		q = q.Where("model LIKE ? OR protocol LIKE ? OR token_name LIKE ? OR `group` LIKE ? OR request_id LIKE ? OR ip_address LIKE ? OR error LIKE ?", like, like, like, like, like, like, like)
-	}
-	if start := parseQueryTime(c.Query("start")); start != nil {
-		q = q.Where("created_at >= ?", *start)
-	}
-	if end := parseQueryTime(c.Query("end")); end != nil {
-		q = q.Where("created_at <= ?", *end)
-	}
-	return q
+	return uint(v), true
 }
 
 func queryInt(c *gin.Context, key string, fallback int) int {
@@ -1534,339 +1184,17 @@ func parseQueryTime(raw string) *time.Time {
 	layouts := []string{time.RFC3339, "2006-01-02", "2006-01-02 15:04:05"}
 	for _, layout := range layouts {
 		if t, err := time.Parse(layout, raw); err == nil {
-			return &t
+			u := t.UTC()
+			return &u
 		}
 	}
 	return nil
 }
 
-func ratio(part, total int64) float64 {
-	if total <= 0 {
-		return 0
-	}
-	return float64(part) / float64(total)
-}
-
-func percentileDuration(values []int64, p float64) int64 {
-	if len(values) == 0 {
-		return 0
-	}
-	if p <= 0 {
-		return values[0]
-	}
-	if p >= 1 {
-		return values[len(values)-1]
-	}
-	idx := int(math.Ceil(float64(len(values))*p)) - 1
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= len(values) {
-		idx = len(values) - 1
-	}
-	return values[idx]
-}
-
-func countLatencyRange(minMs, maxMs int64) int64 {
-	q := store.DB().Model(&store.UsageLog{}).Where("duration_ms >= ?", minMs)
-	if maxMs > 0 {
-		q = q.Where("duration_ms <= ?", maxMs)
-	}
-	var count int64
-	q.Count(&count)
-	return count
-}
-
-// --- Key Quota ---
-
-func fetchKeyQuota(c *gin.Context) {
-	var k store.Key
-	if err := store.DB().First(&k, c.Param("id")).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "key not found"})
-		return
-	}
-	if strings.EqualFold(strings.TrimSpace(k.Group), "ollama") {
-		fetchOllamaKeyQuota(c, k)
-		return
-	}
-	cookie := normalizeAuthCookie(k.Cookie)
-	if cookie == "" {
-		respondKeyQuota(c, k.ID, gin.H{
-			"configured": false,
-			"message":    "cookie not configured",
-		})
-		return
-	}
-
-	workspaceID := normalizeWorkspaceID(k.WorkspaceID)
-	var result *GoQuotaResponse
-	if workspaceID == "" {
-		resolvedWorkspaceID, resolvedResult, err := resolveWorkspaceForQuota(cookie)
-		if err != nil {
-			payload := gin.H{
-				"configured": true,
-				"error":      "workspace_id not configured and auto-detect failed: " + err.Error(),
-				"quota":      nil,
-				"hint":       "请确认 Cookie 包含有效 auth=...；如果返回了候选 Workspace ID，可点击候选保存后重试。",
-			}
-			if autoErr, ok := err.(*workspaceAutoDetectError); ok {
-				if candidates := workspaceCandidatePayload(autoErr.Candidates); len(candidates) > 0 {
-					payload["workspaceCandidates"] = candidates
-				}
-			}
-			respondKeyQuota(c, k.ID, payload)
-			return
-		}
-		workspaceID = resolvedWorkspaceID
-		result = resolvedResult
-		store.DB().Model(&store.Key{}).Where("id = ?", k.ID).Updates(map[string]any{
-			"cookie":       cookie,
-			"workspace_id": workspaceID,
-		})
-		k.Cookie = cookie
-		k.WorkspaceID = workspaceID
-	} else {
-		updates := map[string]any{}
-		if cookie != k.Cookie {
-			updates["cookie"] = cookie
-			k.Cookie = cookie
-		}
-		if workspaceID != strings.TrimSpace(k.WorkspaceID) {
-			updates["workspace_id"] = workspaceID
-			k.WorkspaceID = workspaceID
-		}
-		if len(updates) > 0 {
-			store.DB().Model(&store.Key{}).Where("id = ?", k.ID).Updates(updates)
-		}
-	}
-
-	// Mask cookie value in response
-	maskedCookie := ""
-	if len(cookie) > 12 {
-		maskedCookie = cookie[:8] + "..." + cookie[len(cookie)-4:]
-	} else if len(cookie) > 0 {
-		maskedCookie = "****"
-	}
-
-	var err error
-	if result == nil {
-		result, err = fetchGoQuota(cookie, workspaceID)
-	}
-	if err != nil {
-		respondKeyQuota(c, k.ID, gin.H{
-			"configured":  true,
-			"cookie":      maskedCookie,
-			"workspaceID": workspaceID,
-			"error":       err.Error(),
-			"hint":        quotaErrorHint(err.Error()),
-			"quota":       nil,
-		})
-		return
-	}
-
-	// Show error from upstream
-	if result.Error != "" {
-		respondKeyQuota(c, k.ID, gin.H{
-			"configured":  true,
-			"cookie":      maskedCookie,
-			"workspaceID": workspaceID,
-			"error":       result.Error,
-			"hint":        quotaErrorHint(result.Error),
-			"quota":       nil,
-		})
-		return
-	}
-
-	respondKeyQuota(c, k.ID, gin.H{
-		"configured":  true,
-		"cookie":      maskedCookie,
-		"workspaceID": workspaceID,
-		"useBalance":  result.UseBalance,
-		"quota": gin.H{
-			"rolling": goQuotaBucketPayload(result.RollingUsage),
-			"weekly":  goQuotaBucketPayload(result.WeeklyUsage),
-			"monthly": goQuotaBucketPayload(result.MonthlyUsage),
-		},
-	})
-}
-
-func fetchOllamaKeyQuota(c *gin.Context, k store.Key) {
-	cookie := normalizeOllamaCookie(k.Cookie)
-	if cookie == "" {
-		respondKeyQuota(c, k.ID, gin.H{
-			"provider":   "ollama",
-			"configured": false,
-			"message":    "ollama login cookie not configured",
-		})
-		return
-	}
-
-	result, err := fetchOllamaQuota(cookie, k.ProxyURL)
-	if err != nil {
-		respondKeyQuota(c, k.ID, gin.H{
-			"provider":   "ollama",
-			"configured": true,
-			"cookie":     maskQuotaCookie(cookie),
-			"error":      err.Error(),
-			"hint":       "请从已登录的 ollama.com 页面复制完整 Cookie；设置页用量数据来自 HTML 页面。",
-			"quota":      nil,
-		})
-		return
-	}
-
-	payload := gin.H{
-		"provider":   "ollama",
-		"configured": true,
-		"cookie":     maskQuotaCookie(cookie),
-		"plan":       result.Plan,
-		"quota": gin.H{
-			"session": ollamaUsagePayload(result.Session),
-			"weekly":  ollamaUsagePayload(result.Weekly),
-		},
-	}
-	respondKeyQuota(c, k.ID, payload)
-}
-
-func ollamaUsagePayload(section *OllamaUsageSection) gin.H {
-	if section == nil {
-		return nil
-	}
-	payload := gin.H{
-		"label":        section.Label,
-		"used":         section.Used,
-		"limit":        section.Limit,
-		"usagePercent": section.UsagePercent,
-		"requests":     section.Requests,
-		"model":        section.Model,
-		"resetAt":      section.ResetAt,
-		"balance":      section.Balance,
-		"detail":       section.Detail,
-	}
-	return payload
-}
-
-func maskQuotaCookie(cookie string) string {
-	cookie = strings.TrimSpace(cookie)
-	if cookie == "" {
-		return ""
-	}
-	if len(cookie) <= 12 {
-		return "****"
-	}
-	return cookie[:8] + "..." + cookie[len(cookie)-4:]
-}
-
-func respondKeyQuota(c *gin.Context, keyID uint, payload gin.H) {
-	checkedAt := time.Now().UTC()
-	payload["checkedAt"] = checkedAt.Format(time.RFC3339)
-	if _, exists := payload["usage"]; !exists {
-		payload["usage"] = keyUsagePayload(keyID)
-	}
-	persistKeyQuotaSnapshot(keyID, payload, checkedAt)
-	c.JSON(http.StatusOK, payload)
-}
-
-func persistKeyQuotaSnapshot(keyID uint, payload gin.H, checkedAt time.Time) {
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	store.DB().Model(&store.Key{}).Where("id = ?", keyID).Updates(map[string]any{
-		"quota_snapshot":   string(b),
-		"quota_updated_at": checkedAt,
-	})
-}
-
-func goQuotaBucketPayload(usage *GoQuotaBucket) gin.H {
-	if usage == nil {
-		return gin.H{
-			"usagePercent": nil,
-			"resetInSec":   nil,
-			"resetIn":      "",
-			"status":       "",
-		}
-	}
-	return gin.H{
-		"usagePercent": usage.UsagePercent,
-		"resetInSec":   usage.ResetInSec,
-		"resetIn":      formatGoQuotaReset(usage.ResetInSec),
-		"status":       usage.Status,
-	}
-}
-
-type quotaUsageStats struct {
-	Requests     int64 `json:"requests" gorm:"column:requests"`
-	InputTokens  int64 `json:"inputTokens" gorm:"column:input_tokens"`
-	OutputTokens int64 `json:"outputTokens" gorm:"column:output_tokens"`
-	TotalTokens  int64 `json:"totalTokens" gorm:"column:total_tokens"`
-}
-
-func keyUsagePayload(keyID uint) gin.H {
-	now := time.Now()
-	rollingStart := now.Add(-time.Hour)
-	weeklyStart := now.Add(-7 * 24 * time.Hour)
-	monthlyStart := now.Add(-30 * 24 * time.Hour)
-	return gin.H{
-		"total":   keyUsageStats(keyID, nil),
-		"rolling": keyUsageStats(keyID, &rollingStart),
-		"weekly":  keyUsageStats(keyID, &weeklyStart),
-		"monthly": keyUsageStats(keyID, &monthlyStart),
-	}
-}
-
-func keyUsageStats(keyID uint, since *time.Time) quotaUsageStats {
-	var stats quotaUsageStats
-	q := store.DB().Model(&store.UsageLog{}).Where("key_id = ?", keyID)
-	if since != nil {
-		q = q.Where("created_at >= ?", *since)
-	}
-	q.Select("count(*) as requests, coalesce(sum(input_tokens),0) as input_tokens, coalesce(sum(output_tokens),0) as output_tokens, coalesce(sum(total_tokens),0) as total_tokens").
-		Scan(&stats)
-	return stats
-}
-
-// --- helpers ---
-
-func workspaceCandidatePayload(workspaces []OpenCodeWorkspace) []gin.H {
-	out := make([]gin.H, 0, len(workspaces))
-	for _, ws := range workspaces {
-		id := strings.TrimSpace(ws.ID)
-		if id == "" {
-			continue
-		}
-		item := gin.H{"id": id}
-		if name := strings.TrimSpace(ws.Name); name != "" {
-			item["name"] = name
-		}
-		out = append(out, item)
-	}
-	return out
-}
-
-func quotaErrorHint(errMsg string) string {
-	lower := strings.ToLower(errMsg)
-	if strings.Contains(lower, "httperror") || strings.Contains(lower, "missing usage buckets") {
-		return "请确认 Workspace ID 是 opencode.ai 工作区 ID，且与当前 auth Cookie 属于同一账号；不确定时可清空 Workspace ID 后重新查询自动识别。"
-	}
-	if strings.Contains(lower, "html login page") || strings.Contains(lower, "cookie") || strings.Contains(lower, "public") {
-		return "请重新从浏览器复制包含 auth=... 的 Cookie，Cookie 可能已过期或不是登录态。"
-	}
-	return "请检查 Cookie 与 Workspace ID 是否匹配；如果只填 Cookie，可先清空 Workspace ID 让系统自动识别。"
-}
-
-func maskSecret(s string) string {
-	if len(s) <= 8 {
-		return "****"
-	}
-	return s[:4] + "..." + s[len(s)-4:]
-}
-
-// subtleEqual is a constant-time string compare for the admin password.
 func subtleEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// randomTokenID generates a random JWT ID (jti) for token traceability.
 func randomTokenID() (string, error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {

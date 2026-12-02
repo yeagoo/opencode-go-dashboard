@@ -12,10 +12,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/xb0or/opencode-GO/config"
-	"github.com/xb0or/opencode-GO/pool"
-	"github.com/xb0or/opencode-GO/protocol"
-	"github.com/xb0or/opencode-GO/store"
+	"github.com/yeagoo/opencode-go-dashboard/config"
+	"github.com/yeagoo/opencode-go-dashboard/pool"
+	"github.com/yeagoo/opencode-go-dashboard/protocol"
+	"github.com/yeagoo/opencode-go-dashboard/store"
 )
 
 // responseResult is the structured return value from response handling
@@ -55,8 +55,7 @@ func proxySameProtocolResponse(c *gin.Context, resp *http.Response, stream bool,
 	if resp.StatusCode >= 400 {
 		// For error responses, body should already be read by the caller.
 		if body == nil {
-			body, _ = io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
-			_ = resp.Body.Close()
+			body, _ = readUpstreamErrorBody(resp, maxErrorBodyRead)
 		}
 		errMsg := summarizeUpstreamError(resp.StatusCode, body)
 		if shouldMarkUpstreamFailure(resp.StatusCode) {
@@ -88,10 +87,20 @@ func proxySameProtocolResponse(c *gin.Context, resp *http.Response, stream bool,
 	}
 
 	if !stream && !isSSE {
-		// Non-streaming: read the full body (with a size limit) and validate.
+		// Non-streaming: read and safely decompress the full body within ceiling.
 		if body == nil {
-			body, _ = io.ReadAll(io.LimitReader(resp.Body, maxNonStreamBodyRead))
-			_ = resp.Body.Close()
+			var readErr error
+			body, readErr = ReadUpstreamBody(resp, maxNonStreamBodyRead)
+			if readErr != nil {
+				if isClientContextError(readErr) {
+					markAndLog(c, p, key, route, inbound, statusClientClosedRequest, start, false, nil,
+						"client canceled request: "+readErr.Error())
+					return responseResult{Terminal: true}
+				}
+				markKeyFailure(p, key, http.StatusBadGateway, nil)
+				markAndLog(c, p, key, route, inbound, http.StatusBadGateway, start, false, nil, readErr.Error())
+				return responseResult{Err: readErr, Retryable: true}
+			}
 		}
 		if !isValidJSONForProtocol(body, inbound) {
 			markKeyFailure(p, key, http.StatusBadGateway, body)
@@ -109,6 +118,7 @@ func proxySameProtocolResponse(c *gin.Context, resp *http.Response, stream bool,
 		errMsg := copyErrString(writeErr)
 		if resp.StatusCode < 400 && writeErr == nil {
 			p.MarkSuccess(key.ID)
+			bindSuccessfulSession(c, p, key, inbound, body)
 			markAndLog(c, p, key, route, inbound, resp.StatusCode, start, false, usage, "")
 		} else {
 			markAndLog(c, p, key, route, inbound, resp.StatusCode, start, false, usage, errMsg)
@@ -176,6 +186,7 @@ func proxySameProtocolSSEBuffered(c *gin.Context, resp *http.Response,
 	}
 	if resp.StatusCode < 400 && writeErr == nil {
 		p.MarkSuccess(key.ID)
+		bindSuccessfulSession(c, p, key, inbound, body)
 		markAndLog(c, p, key, route, inbound, resp.StatusCode, start, true, usage, "", timing.Metrics().args()...)
 	} else {
 		markAndLog(c, p, key, route, inbound, resp.StatusCode, start, true, usage, copyErrString(writeErr), timing.Metrics().args()...)
@@ -200,12 +211,26 @@ func proxySameProtocolSSELive(c *gin.Context, resp *http.Response,
 	// hitting ErrBufferFull prematurely. Bytes read ahead but not returned
 	// by readFirstSSEEvent stay in this bufReader for the subsequent
 	// io.Copy — no data is lost.
+	rc, decompressed, wrapErr := WrapUpstreamBody(resp)
+	if wrapErr != nil {
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		markKeyFailure(p, key, http.StatusBadGateway, nil)
+		markAndLog(c, p, key, route, inbound, http.StatusBadGateway, start, true, nil, wrapErr.Error())
+		return responseResult{Err: wrapErr, Retryable: true}
+	}
+	if decompressed {
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Del("Content-Length")
+	}
+
 	timing := newStreamTimingCapture(inbound, start)
-	timedBody := &firstByteTimingReader{src: resp.Body, capture: timing}
+	timedBody := &firstByteTimingReader{src: rc, capture: timing}
 	bufReader := bufio.NewReaderSize(timedBody, maxSSERead)
 	firstEvent, valid, preReadErr := readFirstContentSSEEvent(bufReader, inbound)
 	if !valid {
-		_ = resp.Body.Close()
+		_ = rc.Close()
 		if isClientContextError(preReadErr) {
 			markAndLog(c, p, key, route, inbound, statusClientClosedRequest, start, true, nil,
 				"client canceled request: "+preReadErr.Error())
@@ -232,7 +257,7 @@ func proxySameProtocolSSELive(c *gin.Context, resp *http.Response,
 	// terminating blank line), the client can dispatch it immediately.
 	_, writeErr := c.Writer.Write(firstEvent)
 	if writeErr != nil {
-		_ = resp.Body.Close()
+		_ = rc.Close()
 		markAndLog(c, p, key, route, inbound, resp.StatusCode, start, true, nil, "client write error: "+writeErr.Error(), timing.Metrics().args()...)
 		return responseResult{ResponseStarted: true}
 	}
@@ -270,7 +295,7 @@ func proxySameProtocolSSELive(c *gin.Context, resp *http.Response,
 	}
 	mw := io.MultiWriter(writers...)
 	_, copyErr := io.Copy(mw, bufReader)
-	_ = resp.Body.Close()
+	_ = rc.Close()
 
 	// After streaming, we can no longer failover — response is committed.
 	usage := usageFromSSEBuffer(inbound, tail.bytes())
@@ -302,6 +327,7 @@ func proxySameProtocolSSELive(c *gin.Context, resp *http.Response,
 		default:
 			// response.completed or response.incomplete — healthy terminal.
 			p.MarkSuccess(key.ID)
+			bindSuccessfulSession(c, p, key, inbound, firstEvent)
 			markAndLog(c, p, key, route, inbound, resp.StatusCode, start, true, usage, "", timing.Metrics().args()...)
 			return responseResult{ResponseStarted: true}
 		}
@@ -312,6 +338,7 @@ func proxySameProtocolSSELive(c *gin.Context, resp *http.Response,
 		markAndLog(c, p, key, route, inbound, resp.StatusCode, start, true, usage, "stream copy error: "+copyErr.Error(), timing.Metrics().args()...)
 	} else {
 		p.MarkSuccess(key.ID)
+		bindSuccessfulSession(c, p, key, inbound, nil)
 		markAndLog(c, p, key, route, inbound, resp.StatusCode, start, true, usage, "", timing.Metrics().args()...)
 	}
 	return responseResult{ResponseStarted: true}
@@ -408,9 +435,12 @@ func proxyCrossProtocolResponse(c *gin.Context, resp *http.Response, stream bool
 		if rest != nil {
 			restReader = bytes.NewReader(rest)
 		}
-		acc, convErr := protocol.StreamConvertIncremental(
+		rf, _ := c.Get(ctxReasoningFieldKey)
+		reasoningField, _ := rf.(string)
+		acc, convErr := protocol.StreamConvertIncrementalWithOptions(
 			string(upstreamProto), string(inbound),
 			firstEvent, restReader, timedSW, nil, onFirstEvent,
+			protocol.ConvertOptions{ReasoningField: reasoningField},
 		)
 		if convErr != nil {
 			if isClientContextError(convErr) {
@@ -446,13 +476,18 @@ func proxyCrossProtocolResponse(c *gin.Context, resp *http.Response, stream bool
 			}
 		}
 		p.MarkSuccess(key.ID)
+		bindSuccessfulSession(c, p, key, inbound, body)
 		markAndLog(c, p, key, route, inbound, http.StatusOK, start, true,
 			usageFromIRUsage(acc), "", timing.Metrics().args()...)
 		return responseResult{ResponseStarted: true}
 	}
 
 	// Non-streaming: convert the response.
-	converted, err := protocol.ConvertResponse(upstreamProto, inbound, body)
+	rf, _ := c.Get(ctxReasoningFieldKey)
+	reasoningField, _ := rf.(string)
+	converted, err := protocol.ConvertResponseWithOptions(upstreamProto, inbound, body, protocol.ConvertOptions{
+		ReasoningField: reasoningField,
+	})
 	if err != nil {
 		markKeyFailure(p, key, http.StatusBadGateway, body)
 		errMsg := fmt.Sprintf("upstream %s response could not be decoded: %v; body: %s",
@@ -475,6 +510,7 @@ func proxyCrossProtocolResponse(c *gin.Context, resp *http.Response, stream bool
 	c.Writer.Write(converted)
 
 	p.MarkSuccess(key.ID)
+	bindSuccessfulSession(c, p, key, inbound, converted)
 	usage := usageFromResponse(upstreamProto, body)
 	if usage == nil {
 		usage = usageFromResponse(inbound, converted)
@@ -793,8 +829,22 @@ func proxyCrossProtocolStream(c *gin.Context, resp *http.Response,
 	inbound, upstreamProto config.Protocol,
 	p *pool.Picker, key *store.Key, route config.ModelRoute, start time.Time) responseResult {
 
+	rc, decompressed, wrapErr := WrapUpstreamBody(resp)
+	if wrapErr != nil {
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		markKeyFailure(p, key, http.StatusBadGateway, nil)
+		markAndLog(c, p, key, route, inbound, http.StatusBadGateway, start, true, nil, wrapErr.Error())
+		return responseResult{Err: wrapErr, Retryable: true}
+	}
+	if decompressed {
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Del("Content-Length")
+	}
+
 	timing := newStreamTimingCapture(inbound, start)
-	timedBody := &firstByteTimingReader{src: resp.Body, capture: timing}
+	timedBody := &firstByteTimingReader{src: rc, capture: timing}
 	bufReader := bufio.NewReaderSize(timedBody, maxSSERead)
 	var firstEvent []byte
 	var found bool
@@ -809,7 +859,7 @@ func proxyCrossProtocolStream(c *gin.Context, resp *http.Response,
 	}
 	if readErr != nil || !found {
 		errBody, _ := io.ReadAll(io.LimitReader(bufReader, maxErrorBodyRead))
-		_ = resp.Body.Close()
+		_ = rc.Close()
 		if isClientContextError(readErr) {
 			markAndLog(c, p, key, route, inbound, statusClientClosedRequest, start, true, nil,
 				"client canceled request: "+readErr.Error())
@@ -825,7 +875,7 @@ func proxyCrossProtocolStream(c *gin.Context, resp *http.Response,
 		}
 	}
 	if len(firstEvent) == 0 {
-		_ = resp.Body.Close()
+		_ = rc.Close()
 		markKeyFailure(p, key, http.StatusBadGateway, nil)
 		errMsg := "upstream cross-protocol stream produced no SSE data"
 		markAndLog(c, p, key, route, inbound, http.StatusBadGateway, start, true, nil, errMsg)
@@ -879,11 +929,14 @@ func proxyCrossProtocolStream(c *gin.Context, resp *http.Response,
 		return nil
 	}
 
-	acc, convErr := protocol.StreamConvertIncremental(
+	rf, _ := c.Get(ctxReasoningFieldKey)
+	reasoningField, _ := rf.(string)
+	acc, convErr := protocol.StreamConvertIncrementalWithOptions(
 		string(upstreamProto), string(inbound),
 		firstEvent, bufReader, timedSW, nil, onFirstEvent,
+		protocol.ConvertOptions{ReasoningField: reasoningField},
 	)
-	_ = resp.Body.Close()
+	_ = rc.Close()
 	if convErr != nil {
 		if isClientContextError(convErr) {
 			status := http.StatusOK
@@ -934,6 +987,14 @@ func proxyCrossProtocolStream(c *gin.Context, resp *http.Response,
 		}
 	}
 	p.MarkSuccess(key.ID)
+	bindSuccessfulSession(c, p, key, inbound, nil)
+	if inbound == config.ProtocolResponses && acc != nil && acc.ID != "" {
+		if optsAny, ok := c.Get(ctxSessionOptsKey); ok {
+			if opts, ok2 := optsAny.(pool.SessionPickOptions); ok2 {
+				p.BindResponseID(opts.TokenID, opts.ChannelOrGroup, acc.ID, key.ID)
+			}
+		}
+	}
 	markAndLog(c, p, key, route, inbound, http.StatusOK, start, true,
 		usageFromIRUsage(acc), "", timing.Metrics().args()...)
 	return responseResult{ResponseStarted: true}

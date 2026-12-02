@@ -28,8 +28,10 @@ export function useUsage(api, showToast, t) {
   const logs = ref([]);
   const loading = ref(false);
   const selected = ref(null);
+  const attempts = ref([]);
+  const attemptsLoading = ref(false);
   const apiSummary = ref(null);
-  const filters = reactive({ q: '', status: '', protocol: '', stream: '', start: '', end: '', pageSize: 25 });
+  const filters = reactive({ q: '', status: '', channel: '', outcome_status: '', billing_mode: '', protocol: '', stream: '', start: '', end: '', pageSize: 25 });
   const pagination = reactive({ page: 1, page_size: 25, total: 0 });
 
   const pageSummary = computed(() => {
@@ -67,6 +69,9 @@ export function useUsage(api, showToast, t) {
     p.set('page_size', String(filters.pageSize || pagination.page_size));
     if (filters.q.trim()) p.set('q', filters.q.trim());
     if (filters.status) p.set('status', filters.status);
+    if (filters.channel) p.set('channel', filters.channel);
+    if (filters.outcome_status) p.set('outcome_status', filters.outcome_status);
+    if (filters.billing_mode) p.set('billing_mode', filters.billing_mode);
     if (filters.protocol.trim()) p.set('protocol', filters.protocol.trim());
     if (filters.stream) p.set('stream', filters.stream);
     if (filters.start) p.set('start', new Date(filters.start).toISOString());
@@ -103,6 +108,9 @@ export function useUsage(api, showToast, t) {
   function reset() {
     filters.q = '';
     filters.status = '';
+    filters.channel = '';
+    filters.outcome_status = '';
+    filters.billing_mode = '';
     filters.protocol = '';
     filters.stream = '';
     filters.start = '';
@@ -134,12 +142,24 @@ export function useUsage(api, showToast, t) {
     load();
   }
 
-  function openDetail(row) {
+  async function openDetail(row) {
     selected.value = row;
+    attempts.value = [];
+    if (!row || !row.request_id) return;
+    attemptsLoading.value = true;
+    try {
+      const d = await api('/usage/' + encodeURIComponent(row.request_id) + '/attempts', 'GET', null, t);
+      attempts.value = d.data || [];
+    } catch (_) {
+      attempts.value = [];
+    } finally {
+      attemptsLoading.value = false;
+    }
   }
 
   function closeDetail() {
     selected.value = null;
+    attempts.value = [];
   }
 
   function formatDuration(ms) {
@@ -261,6 +281,8 @@ export function useUsage(api, showToast, t) {
     pagination,
     summary,
     selected,
+    attempts,
+    attemptsLoading,
     load,
     apply,
     reset,

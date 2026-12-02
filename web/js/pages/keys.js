@@ -1,6 +1,5 @@
 /**
- * API 密钥管理页面 - 组合式函数
- * 支持模态框添加和修改密钥设置，以及 Go 限额查询
+ * API 密钥池管理页面 - 支持 OpenCode Go / Zen / Ollama 三渠道与官方 /v1/usage 限额展示
  */
 
 import { validateRequired } from "../api.js?v=20260619a";
@@ -10,107 +9,83 @@ export function useKeys(api, showToast, t, showConfirm) {
   const keys = ref([]);
   const showKeyModal = ref(false);
   const editingKeyId = ref(null);
-  const githubImportLoading = ref(false);
   const quotaLoading = ref({});
   const quotaData = ref({});
-  const quotaResetAt = ref({});
+  const refreshingAll = ref(false);
   const quotaTick = ref(Date.now());
   let quotaTimer = null;
   let quotaRefreshTimer = null;
-  const quotaRefreshIntervalMs = 5 * 60 * 1000;
+  const quotaRefreshIntervalMs = 3 * 60 * 1000;
+
+  const currentGroup = ref("go");
 
   const newKey = reactive({
     value: "",
     label: "",
+    quota_scope: "",
+    plan_tier: "",
     weight: 1,
     proxy_url: "",
-    cookie: "",
-    workspace_id: "",
-  });
-  const githubImport = reactive({
-    username: "",
-    password: "",
-    otp: "",
-    totp_secret: "",
   });
 
   function openKeyModal() {
     editingKeyId.value = null;
-    resetGithubImport();
     newKey.value = "";
     newKey.label = "";
+    newKey.quota_scope = "";
+    newKey.plan_tier = "";
     newKey.weight = 1;
     newKey.proxy_url = "";
-    newKey.cookie = "";
-    newKey.workspace_id = "";
     showKeyModal.value = true;
-  }
-
-  function openGithubImportModal() {
-    openKeyModal();
   }
 
   function openKeySettings(key) {
     editingKeyId.value = key.id;
     newKey.value = "";
     newKey.label = key.label || "";
+    newKey.quota_scope = key.quota_scope || "";
+    newKey.plan_tier = key.plan_tier || "";
     newKey.weight = key.weight || 1;
     newKey.proxy_url = key.proxy_url || "";
-    newKey.cookie = key.cookie || "";
-    newKey.workspace_id = key.workspace_id || "";
     showKeyModal.value = true;
   }
 
   function closeKeyModal() {
     showKeyModal.value = false;
     editingKeyId.value = null;
-    resetGithubImport();
   }
 
-  function resetGithubImport() {
-    githubImport.username = "";
-    githubImport.password = "";
-    githubImport.otp = "";
-    githubImport.totp_secret = "";
-    githubImportLoading.value = false;
+  function snapshotFromKey(k) {
+    if (!k) return null;
+    const hasOfficial =
+      k.rolling_pct !== null && k.rolling_pct !== undefined ||
+      k.weekly_pct !== null && k.weekly_pct !== undefined ||
+      k.monthly_pct !== null && k.monthly_pct !== undefined ||
+      Boolean(k.quota_checked_at) ||
+      Boolean(k.quota_error);
+    if (!hasOfficial) return null;
+    const checkedMs = k.quota_checked_at ? new Date(k.quota_checked_at).getTime() : 0;
+    const stale = !checkedMs || (Date.now() - checkedMs) > 10 * 60 * 1000;
+    return {
+      key_id: k.id,
+      channel: k.channel || currentGroup.value,
+      supported: (k.channel || currentGroup.value) === "go",
+      plan_tier: k.plan_tier || "",
+      quota_scope: k.quota_scope || "",
+      checked_at: k.quota_checked_at || null,
+      stale,
+      rolling_pct: k.rolling_pct,
+      rolling_status: k.rolling_status || "",
+      rolling_reset: k.rolling_reset_at || null,
+      weekly_pct: k.weekly_pct,
+      weekly_status: k.weekly_status || "",
+      weekly_reset: k.weekly_reset_at || null,
+      monthly_pct: k.monthly_pct,
+      monthly_status: k.monthly_status || "",
+      monthly_reset: k.monthly_reset_at || null,
+      quota_error: k.quota_error || "",
+    };
   }
-
-  function normalizeCookieInput(raw, group = currentGroup.value) {
-    let value = String(raw || "").trim();
-    if (!value) return "";
-    value = value
-      .replace(/^cookie:\s*/i, "")
-      .replace(/^set-cookie:\s*/i, "")
-      .trim();
-    if (group === "ollama") {
-      return value
-        .split(";")
-        .map((part) => part.trim())
-        .filter((part) => part && part.includes("=") && !/^(path|domain|expires|max-age|secure|httponly|samesite)=/i.test(part))
-        .join("; ");
-    }
-    const match = value.match(/(?:^|[;\s])auth=([^;\s]+)/i);
-    if (match && match[1]) return "auth=" + match[1].trim();
-    if (!value.includes("=")) return "auth=" + value;
-    return value;
-  }
-
-  function normalizeKeyCookie() {
-    newKey.cookie = normalizeCookieInput(newKey.cookie, currentGroup.value);
-  }
-
-  function normalizeWorkspaceInput(raw) {
-    const value = String(raw || "").trim();
-    if (!value) return "";
-    const match = value.match(/\b(wrk_[A-Za-z0-9][A-Za-z0-9_-]{5,127})\b/i);
-    return match && match[1] ? match[1] : value;
-  }
-
-  function normalizeKeyWorkspace() {
-    newKey.workspace_id = normalizeWorkspaceInput(newKey.workspace_id);
-  }
-
-  const currentGroup = ref("go");
 
   async function load(group) {
     if (group) currentGroup.value = group;
@@ -119,19 +94,14 @@ export function useKeys(api, showToast, t, showConfirm) {
       const rows = d.data || [];
       keys.value = rows;
       const nextQuota = {};
-      const nextResetAt = {};
-      for (const key of rows) {
-        if (key.last_quota) {
-          nextQuota[key.id] = key.last_quota;
-          nextResetAt[key.id] = quotaResetTimes(key.last_quota);
-        }
+      for (const k of rows) {
+        const snap = snapshotFromKey(k);
+        if (snap) nextQuota[k.id] = snap;
       }
       quotaData.value = nextQuota;
-      quotaResetAt.value = nextResetAt;
-      if (Object.keys(nextQuota).length || hasQuotaConfiguredKeys()) startQuotaTicker();
-      if (hasQuotaConfiguredKeys()) {
+      if (currentGroup.value === "go" && rows.length > 0) {
+        startQuotaTicker();
         startQuotaAutoRefresh();
-        refreshConfiguredQuotas({ silent: true });
       } else {
         stopQuotaAutoRefresh();
       }
@@ -142,22 +112,20 @@ export function useKeys(api, showToast, t, showConfirm) {
 
   async function add() {
     const editing = Boolean(editingKeyId.value);
-    if (!editing && !validateRequired(newKey.value, t("keys.keyValue"), t, showToast))
+    if (!editing && !validateRequired(newKey.value, t("keys.keyValue"), t, showToast)) {
       return;
+    }
     try {
       const payload = {
         value: newKey.value,
+        channel: currentGroup.value,
         group: currentGroup.value,
         label: newKey.label,
+        quota_scope: String(newKey.quota_scope || "").trim(),
+        plan_tier: String(newKey.plan_tier || "").trim(),
         weight: newKey.weight || 1,
         proxy_url: newKey.proxy_url,
       };
-      if (newKey.cookie) {
-        payload.cookie = normalizeCookieInput(newKey.cookie, currentGroup.value);
-      }
-      if (currentGroup.value === 'go') {
-        payload.workspace_id = normalizeWorkspaceInput(newKey.workspace_id);
-      }
       if (editing) {
         await api("/keys/" + editingKeyId.value, "PATCH", payload, t);
         showToast(t("keys.updateBtn"));
@@ -169,35 +137,6 @@ export function useKeys(api, showToast, t, showConfirm) {
       load();
     } catch (e) {
       showToast(e.message, "error");
-    }
-  }
-
-  async function importGithubKey() {
-    if (!validateRequired(githubImport.username, t("keys.githubLogin"), t, showToast)) return;
-    if (!validateRequired(githubImport.password, t("keys.githubPassword"), t, showToast)) return;
-    githubImportLoading.value = true;
-    try {
-      const d = await api(
-        "/keys/import-github",
-        "POST",
-        {
-          username: githubImport.username,
-          password: githubImport.password,
-          otp: githubImport.otp,
-          totp_secret: githubImport.totp_secret,
-          label: newKey.label,
-          weight: newKey.weight || 1,
-          proxy_url: newKey.proxy_url,
-        },
-        t
-      );
-      showToast(t("keys.githubImportSuccess", { count: d.imported || 0 }));
-      closeKeyModal();
-      load();
-    } catch (e) {
-      showToast(e.message, "error");
-    } finally {
-      githubImportLoading.value = false;
     }
   }
 
@@ -223,24 +162,17 @@ export function useKeys(api, showToast, t, showConfirm) {
   async function fetchQuota(id, options = {}) {
     if (quotaLoading.value[id]) return quotaData.value[id];
     const silent = Boolean(options.silent);
+    const force = options.refresh !== false ? "?refresh=1" : "";
     quotaLoading.value[id] = true;
     try {
-      const d = await api("/keys/" + id + "/quota", "GET", null, t);
+      const d = await api("/keys/" + id + "/quota" + force, "GET", null, t);
       quotaData.value[id] = d;
-      quotaResetAt.value[id] = quotaResetTimes(d);
       startQuotaTicker();
-      const key = keys.value.find((item) => item.id === id);
-      if (key) {
-        if (d?.workspaceID) key.workspace_id = d.workspaceID;
-        if (d?.checkedAt) key.quota_updated_at = d.checkedAt;
-        key.last_quota = d;
-      }
-      if (!silent && d && d.error) {
-        showToast(d.hint || d.error, "error");
+      if (!silent && (d.sync_error || d.quota_error)) {
+        showToast(d.sync_error || d.quota_error, "error");
       }
       return d;
     } catch (e) {
-      quotaData.value[id] = { error: e.message, configured: false };
       if (!silent) showToast(e.message, "error");
       return quotaData.value[id];
     } finally {
@@ -248,31 +180,28 @@ export function useKeys(api, showToast, t, showConfirm) {
     }
   }
 
-  function hasQuotaConfiguredKeys() {
-    return keys.value.some((key) => quotaKeyCanRefresh(key));
-  }
-
-  function quotaKeyCanRefresh(key) {
-    return Boolean(String(key?.cookie || "").trim());
-  }
-
-  function quotaRefreshKeyIds() {
-    return keys.value.filter(quotaKeyCanRefresh).map((key) => key.id);
-  }
-
-  async function refreshConfiguredQuotas(options = {}) {
-    const ids = quotaRefreshKeyIds();
-    if (!ids.length) {
-      stopQuotaAutoRefresh();
-      return;
+  async function refreshAllQuotas(options = {}) {
+    if (currentGroup.value !== "go" || refreshingAll.value) return;
+    refreshingAll.value = true;
+    try {
+      await api("/keys/quota/refresh-all", "POST", {}, t);
+      await load("go");
+      if (!options.silent) {
+        showToast(t("keys.quotaRefreshed"));
+      }
+    } catch (e) {
+      if (!options.silent) showToast(e.message, "error");
+    } finally {
+      refreshingAll.value = false;
     }
-    await Promise.all(ids.map((id) => fetchQuota(id, { silent: options.silent !== false })));
   }
 
   function startQuotaAutoRefresh() {
-    if (quotaRefreshTimer || !hasQuotaConfiguredKeys()) return;
+    if (quotaRefreshTimer || currentGroup.value !== "go") return;
     quotaRefreshTimer = setInterval(() => {
-      refreshConfiguredQuotas({ silent: true });
+      if (currentGroup.value === "go" && keys.value.length > 0) {
+        refreshAllQuotas({ silent: true });
+      }
     }, quotaRefreshIntervalMs);
   }
 
@@ -282,44 +211,9 @@ export function useKeys(api, showToast, t, showConfirm) {
     quotaRefreshTimer = null;
   }
 
-  async function useQuotaWorkspaceCandidate(id, candidate) {
-    const workspaceID =
-      typeof candidate === "string" ? candidate : String(candidate?.id || "").trim();
-    if (!workspaceID) return;
-
-    const key = keys.value.find((item) => item.id === id);
-    if (!key) {
-      showToast("未找到对应密钥", "error");
-      return;
-    }
-
-    try {
-      await api(
-        "/keys/" + id,
-        "PATCH",
-        {
-          label: key.label || "",
-          weight: key.weight || 1,
-          proxy_url: key.proxy_url || "",
-          cookie: key.cookie || "",
-          workspace_id: workspaceID,
-          enabled: Boolean(key.enabled),
-        },
-        t
-      );
-      key.workspace_id = workspaceID;
-      quotaData.value[id] = null;
-      showToast("Workspace ID 已保存，正在重新查询");
-      await fetchQuota(id);
-      load();
-    } catch (e) {
-      showToast(e.message, "error");
-    }
-  }
-
   async function remove(id) {
     const item = keys.value.find((k) => k.id === id);
-    const name = item ? item.label || item.value : "";
+    const name = item ? item.label || item.value_preview : "";
     showConfirm(
       "deleteKey",
       async () => {
@@ -335,76 +229,82 @@ export function useKeys(api, showToast, t, showConfirm) {
     );
   }
 
-  // Format quota percent display
   function quotaPercent(percent) {
-    if (percent === null || percent === undefined) return "—";
-    return percent + "%";
+    if (percent === null || percent === undefined || percent === "") return "—";
+    const n = Number(percent);
+    if (!Number.isFinite(n)) return "—";
+    return Math.round(n) + "%";
   }
 
-  function quotaBadgeClass(percent) {
+  function quotaBarWidth(percent) {
+    const n = Number(percent);
+    if (!Number.isFinite(n) || n <= 0) return "0%";
+    return Math.min(100, Math.max(2, Math.round(n))) + "%";
+  }
+
+  function quotaBadgeClass(percent, status) {
+    if (status === "rate-limited") return "badge-red";
     if (percent === null || percent === undefined || percent === "") return "badge";
-    if (percent >= 80) return "badge-red";
-    if (percent >= 50) return "badge-yellow";
+    const n = Number(percent);
+    if (n >= 80) return "badge-red";
+    if (n >= 50) return "badge-yellow";
     return "badge-green";
   }
 
-  function quotaBuckets(data, keyId) {
+  function quotaBuckets(data) {
     quotaTick.value;
-    if (data?.provider === "ollama") {
-      const quota = data?.quota || {};
-      return [
-        { key: "session", provider: "ollama", ...(quota.session || {}), label: t("keys.ollamaSession") },
-        { key: "weekly", provider: "ollama", ...(quota.weekly || {}), label: t("keys.ollamaWeekly") },
-      ].filter((bucket) =>
-        bucket.detail ||
-        bucket.used ||
-        bucket.limit ||
-        bucket.usagePercent !== null && bucket.usagePercent !== undefined
-      );
+    if (!data) return [];
+    const out = [];
+    if (data.rolling_pct !== null && data.rolling_pct !== undefined || data.rolling_reset) {
+      out.push({
+        key: "rolling",
+        label: "5h " + t("keys.quotaRolling"),
+        pct: data.rolling_pct ?? 0,
+        status: data.rolling_status || "",
+        resetAt: data.rolling_reset,
+      });
     }
-    const quota = data?.quota || {};
-    const usage = data?.usage || {};
-    const resets = quotaResetAt.value[keyId] || {};
-    return [
-      { key: "total", label: t("keys.quotaTotal"), usage: usage.total || {} },
-      { key: "rolling", label: t("keys.quotaRolling"), ...(quota.rolling || {}), usage: usage.rolling || {}, resetAt: resets.rolling },
-      { key: "weekly", label: t("keys.quotaWeekly"), ...(quota.weekly || {}), usage: usage.weekly || {}, resetAt: resets.weekly },
-      { key: "monthly", label: t("keys.quotaMonthly"), ...(quota.monthly || {}), usage: usage.monthly || {}, resetAt: resets.monthly },
-    ];
+    if (data.weekly_pct !== null && data.weekly_pct !== undefined || data.weekly_reset) {
+      out.push({
+        key: "weekly",
+        label: t("keys.quotaWeekly"),
+        pct: data.weekly_pct ?? 0,
+        status: data.weekly_status || "",
+        resetAt: data.weekly_reset,
+      });
+    }
+    if (data.monthly_pct !== null && data.monthly_pct !== undefined || data.monthly_reset) {
+      out.push({
+        key: "monthly",
+        label: t("keys.quotaMonthly"),
+        pct: data.monthly_pct ?? 0,
+        status: data.monthly_status || "",
+        resetAt: data.monthly_reset,
+      });
+    }
+    return out;
   }
 
   function quotaResetLabel(bucket) {
     quotaTick.value;
-    if (!bucket || bucket.key === "total") return "";
-    if (typeof bucket.resetAt === "string" && bucket.resetAt.trim()) {
-      const time = bucket.provider === "ollama"
-        ? localizeOllamaReset(bucket.resetAt)
-        : bucket.resetAt.trim();
-      return t("keys.quotaResetText", { time });
-    }
-    const resetAt = Number(bucket.resetAt || 0);
-    if (!Number.isFinite(resetAt) || resetAt <= 0) return t("keys.quotaResetUnknown");
-    const remaining = Math.max(0, Math.floor((resetAt - Date.now()) / 1000));
-    const resetAtLabel = new Date(resetAt).toLocaleString([], {
+    if (!bucket || !bucket.resetAt) return "";
+    const ms = new Date(bucket.resetAt).getTime();
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const remaining = Math.max(0, Math.floor((ms - Date.now()) / 1000));
+    const resetAtLabel = new Date(ms).toLocaleString([], {
       month: "2-digit",
       day: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
     });
-    return (
-      t("keys.quotaResetAt", { time: resetAtLabel }) +
-      "（" +
-      t("keys.quotaCountdown", { time: formatQuotaReset(remaining) }) +
-      "）"
-    );
+    return t("keys.quotaResetAt", { time: resetAtLabel }) + " (" + t("keys.quotaCountdown", { time: formatQuotaReset(remaining) }) + ")";
   }
 
   function quotaCheckedLabel(data) {
-    const raw = data?.checkedAt || data?.checked_at;
-    if (!raw) return "";
-    const date = new Date(raw);
-    if (Number.isNaN(date.getTime())) return "";
-    return t("keys.quotaCheckedAt", { time: date.toLocaleString() });
+    if (!data?.checked_at) return "";
+    const d = new Date(data.checked_at);
+    if (Number.isNaN(d.getTime())) return "";
+    return t("keys.quotaCheckedAt", { time: d.toLocaleString() });
   }
 
   function formatQuotaReset(seconds) {
@@ -418,70 +318,6 @@ export function useKeys(api, showToast, t, showConfirm) {
     if (hours) parts.push(hours + " " + t("keys.quotaHour"));
     if (minutes || parts.length === 0) parts.push(minutes + " " + t("keys.quotaMinute"));
     return parts.slice(0, 2).join(" ");
-  }
-
-  function quotaUsageLabel(bucket) {
-    if (bucket?.provider === "ollama") {
-      const parts = [];
-      if (bucket.usagePercent !== null && bucket.usagePercent !== undefined) {
-        parts.push(`${quotaPercent(bucket.usagePercent)} ${t("keys.quotaUsed")}`);
-      }
-      if (bucket.used && bucket.limit) {
-        parts.push(`${bucket.used} / ${bucket.limit}`);
-      }
-      if (bucket.requests) {
-        parts.push(`${bucket.requests} ${t("keys.quotaRequests")}`);
-      }
-      if (bucket.model) {
-        parts.push(`${t("keys.quotaModel")}: ${bucket.model}`);
-      }
-      return parts.join(" · ") || t("keys.quotaUnavailable");
-    }
-    const usage = bucket?.usage || {};
-    const requests = formatQuotaNumber(usage.requests);
-    const tokens = formatQuotaNumber(usage.totalTokens ?? usage.total_tokens);
-    return `${requests} ${t("keys.quotaRequests")} · ${tokens} ${t("keys.quotaTokens")}`;
-  }
-
-  function localizeOllamaReset(value) {
-    const text = String(value || "").trim();
-    if (!text || localeIsEnglish()) return text;
-    const units = {
-      second: "秒",
-      seconds: "秒",
-      minute: "分钟",
-      minutes: "分钟",
-      hour: "小时",
-      hours: "小时",
-      day: "天",
-      days: "天",
-      week: "周",
-      weeks: "周",
-    };
-    return text.replace(/\b(\d+(?:\.\d+)?)\s*(seconds?|minutes?|hours?|days?|weeks?)\b/gi, (_, amount, unit) => `${amount} ${units[unit.toLowerCase()] || unit}`);
-  }
-
-  function localeIsEnglish() {
-    return document.documentElement.lang === "en" || localStorage.getItem("admin_locale") === "en";
-  }
-
-  function formatQuotaNumber(value) {
-    const n = Number(value || 0);
-    if (!Number.isFinite(n) || n <= 0) return "0";
-    return n.toLocaleString();
-  }
-
-  function quotaResetTimes(data) {
-    const checkedAt = new Date(data?.checkedAt || data?.checked_at || Date.now()).getTime();
-    const quota = data?.quota || {};
-    const out = {};
-    for (const key of ["rolling", "weekly", "monthly"]) {
-      const sec = Number(quota[key]?.resetInSec);
-      if (Number.isFinite(checkedAt) && Number.isFinite(sec) && sec > 0) {
-        out[key] = checkedAt + sec * 1000;
-      }
-    }
-    return out;
   }
 
   function startQuotaTicker() {
@@ -499,58 +335,31 @@ export function useKeys(api, showToast, t, showConfirm) {
     stopQuotaAutoRefresh();
   }
 
-  function quotaWorkspaceCandidates(data) {
-    if (!data || !Array.isArray(data.workspaceCandidates)) return [];
-    return data.workspaceCandidates.filter((item) =>
-      typeof item === "string" ? item.trim() : item && item.id
-    );
-  }
-
-  function quotaCandidateLabel(candidate) {
-    if (typeof candidate === "string") return candidate;
-    const id = String(candidate?.id || "");
-    const name = String(candidate?.name || "").trim();
-    return name ? name + " (" + id + ")" : id;
-  }
-
   return {
     keys,
     currentGroup,
     newKey,
-    githubImport,
-    githubImportLoading,
     editingKeyId,
     showKeyModal,
     quotaLoading,
     quotaData,
-    quotaResetAt,
+    refreshingAll,
     openKeyModal,
-    openGithubImportModal,
     openKeySettings,
     closeKeyModal,
     load,
     add,
-    importGithubKey,
     toggle,
     resetCooldown,
     fetchQuota,
-    refreshConfiguredQuotas,
-    startQuotaAutoRefresh,
-    stopQuotaAutoRefresh,
-    useQuotaWorkspaceCandidate,
+    refreshAllQuotas,
     remove,
     quotaPercent,
+    quotaBarWidth,
     quotaBadgeClass,
     quotaBuckets,
     quotaResetLabel,
-    quotaUsageLabel,
     quotaCheckedLabel,
-    quotaWorkspaceCandidates,
-    quotaCandidateLabel,
-    normalizeCookieInput,
-    normalizeKeyCookie,
-    normalizeWorkspaceInput,
-    normalizeKeyWorkspace,
     startQuotaTicker,
     stopQuotaTicker,
   };

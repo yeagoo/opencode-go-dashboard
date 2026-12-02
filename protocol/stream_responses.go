@@ -1,66 +1,38 @@
 package protocol
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
 	"io"
 )
 
 // ResponsesStreamDecoder reads an OpenAI Responses API SSE stream and emits
-// IRStreamEvents via the callback.  Responses SSE lines use the same
-// data: <json>\n\n format as other OpenAI protocols.
-//
-// P0-1: tracks whether a terminal event was seen
-// (response.completed/incomplete/failed). If EOF is reached without one, the
-// decoder returns io.ErrUnexpectedEOF so the caller does NOT call onComplete
-// (which would synthesize a fake response.completed).
+// IRStreamEvents via the callback.
 func ResponsesStreamDecoder(r io.Reader, onEvent func(*IRStreamEvent) error) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 256*1024), 256*1024)
 	terminalSeen := false
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		if !bytes.HasPrefix(line, []byte("data: ")) {
-			continue
-		}
-		payload := bytes.TrimSpace(line[6:])
-		if len(payload) == 0 {
-			continue
-		}
+	err := decodeSSEDataFrames(r, func(_ string, payload []byte) (bool, error) {
 		if bytes.Equal(payload, []byte("[DONE]")) {
-			// P0-1 (round-6): [DONE] is a clean terminator ONLY when a real
-			// terminal event (response.completed/incomplete/failed) was
-			// already seen. If [DONE] arrives without a preceding terminal
-			// event, the upstream stream was truncated — return
-			// io.ErrUnexpectedEOF so the caller does NOT synthesize a fake
-			// success completion.
 			if !terminalSeen {
-				return io.ErrUnexpectedEOF
+				return false, io.ErrUnexpectedEOF
 			}
-			return nil
+			return true, nil
 		}
-		ev, err := DecodeResponsesStreamEvent(payload)
-		if err != nil {
-			// P0-2/P0-3: a malformed data: payload is a decoder error.
-			return fmt.Errorf("responses stream: malformed data payload: %w", err)
+		ev, decErr := DecodeResponsesStreamEvent(payload)
+		if decErr != nil {
+			return false, fmt.Errorf("responses stream: malformed data payload: %w", decErr)
 		}
-		if err := onEvent(ev); err != nil {
-			return err
+		if cbErr := onEvent(ev); cbErr != nil {
+			return false, cbErr
 		}
 		switch ev.Type {
 		case "response.completed", "response.incomplete", "response.failed":
 			terminalSeen = true
 		}
-	}
-	if err := scanner.Err(); err != nil {
+		return false, nil
+	})
+	if err != nil {
 		return err
 	}
-	// P0-1: clean EOF without response.completed/incomplete/failed →
-	// unexpected EOF.
 	if !terminalSeen {
 		return io.ErrUnexpectedEOF
 	}

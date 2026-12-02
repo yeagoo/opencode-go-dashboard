@@ -6,19 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/xb0or/opencode-GO/config"
-	"github.com/xb0or/opencode-GO/internal/router"
-	"github.com/xb0or/opencode-GO/pool"
-	"github.com/xb0or/opencode-GO/protocol"
-	"github.com/xb0or/opencode-GO/store"
-	"github.com/xb0or/opencode-GO/upstream"
+	"github.com/yeagoo/opencode-go-dashboard/config"
+	"github.com/yeagoo/opencode-go-dashboard/internal/router"
+	"github.com/yeagoo/opencode-go-dashboard/pool"
+	"github.com/yeagoo/opencode-go-dashboard/protocol"
+	"github.com/yeagoo/opencode-go-dashboard/store"
+	"github.com/yeagoo/opencode-go-dashboard/upstream"
 )
 
 // proxyChat handles POST /v1/chat/completions (OpenAI Chat Completions).
@@ -101,29 +100,19 @@ type attemptResult struct {
 func proxyRequest(c *gin.Context, p *pool.Picker, inbound config.Protocol, upstreamPath string) {
 	start := time.Now()
 
-	// Read the original inbound body — this is immutable and used as the
-	// starting point for per-upstream conversion.
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		// http.MaxBytesReader (set in bodyLimitMiddleware) returns a
-		// *http.MaxBytesError when the body exceeds the limit; that must
-		// be reported as 413, not 400.
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			writeOpenAIError(c, http.StatusRequestEntityTooLarge,
-				"request_too_large", "request body exceeds the maximum allowed size")
-			return
-		}
-		writeOpenAIError(c, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
+	// Read the original inbound body — supports identity, gzip, and zstd within
+	// strict byte ceilings, returning 413/415 explicitly on violations.
+	body, ok := ReadClientRequestBody(c, maxRequestBodyBytes)
+	if !ok {
 		return
 	}
-	_ = c.Request.Body.Close()
 
 	head := parseRequestBody(c.Request.URL.Path, body)
 	originalBody := head.Body
 
 	resolution := router.Resolve(head.Model, inbound)
 	if resolution.NotFound {
+		releaseReservedRequest(c)
 		writeOpenAIError(c, http.StatusNotFound, "model_not_found",
 			"model not found: "+head.Model)
 		return
@@ -131,10 +120,20 @@ func proxyRequest(c *gin.Context, p *pool.Picker, inbound config.Protocol, upstr
 	route := resolution.Route
 	routed := !resolution.IsPassthrough
 	if routed && !route.IsEnabled() {
+		releaseReservedRequest(c)
 		writeOpenAIError(c, http.StatusForbidden, "model_disabled",
 			"model is disabled by administrator: "+route.ID)
 		return
 	}
+
+	pol := extractRequestPolicyContext(c, inbound, originalBody)
+	if !checkModelAccessPolicy(c, pol, route) {
+		return
+	}
+
+	tracker := beginRequestTracking(c, route, inbound, start, head.Stream)
+	tracker.costMeta = extractCostRequestMeta(originalBody)
+	defer tracker.flush()
 
 	// Stash the route's original group for logging/debugging.
 	// The actual group used per-upstream is resolved inside the failover loop
@@ -169,18 +168,14 @@ func proxyRequest(c *gin.Context, p *pool.Picker, inbound config.Protocol, upstr
 		// usage log) so they all use the same group.
 		upstreamGroup := route.ResolveUpstreamGroup(currentUpstream)
 
-		// Check token permission for this upstream's resolved group.
-		// Each upstream may map to a different group via UpstreamGroups,
-		// so we must re-check every iteration.
-		// Permission-denied upstreams are silently skipped — they do NOT
-		// overwrite lastResult so a real upstream failure is preserved.
-		if tokAny, exists := c.Get("token"); exists {
-			if tok, ok := tokAny.(*store.Token); ok && !pool.GroupAllowed(tok, upstreamGroup) {
+		if allowed, permDenied, polErr := checkChannelPolicy(pol, ui, currentUpstream, upstreamGroup); !allowed {
+			if permDenied {
 				if ui+1 < len(upstreamsToTry) {
 					continue
 				}
 				// Last upstream and no upstream was ever attempted — return 403.
 				if !attemptedAny {
+					releaseReservedRequest(c)
 					writeOpenAIError(c, http.StatusForbidden, "permission_denied",
 						"this token is not allowed to use group: "+upstreamGroup)
 					return
@@ -188,6 +183,14 @@ func proxyRequest(c *gin.Context, p *pool.Picker, inbound config.Protocol, upstr
 				// A real upstream was attempted — fall through to return its result.
 				break
 			}
+			attemptedAny = true
+			if polErr != nil && lastResult.Response == nil && (lastResult.Err == nil || lastResult.Status == http.StatusServiceUnavailable) {
+				lastResult = *polErr
+			}
+			if ui+1 < len(upstreamsToTry) {
+				continue
+			}
+			break
 		}
 		attemptedAny = true
 		// P1-1: do NOT mutate the original route — create a per-iteration
@@ -199,20 +202,9 @@ func proxyRequest(c *gin.Context, p *pool.Picker, inbound config.Protocol, upstr
 		// --------------- Ollama upstream ---------------
 		if currentUpstream == config.UpstreamOllama {
 			// Pass the original body — proxyOllamaRequest handles all
-			// conversion internally. Do NOT call buildUpstreamBody here
-			// to avoid double conversion (the outer loop would convert
-			// to Chat, then the helper would try to convert again).
-			// G1: upstreamGroup is pre-resolved by the outer loop and passed
-			// in so Ollama does NOT re-resolve via TargetGroup.
-			result := proxyOllamaRequest(c, p, routeCopy, inbound, originalBody, head, start, upstreamGroup)
-			if c.Writer.Written() {
-				return
-			}
-			if result.Terminal {
-				// Client disconnected — stop immediately.
-				return
-			}
-			if result.Handled {
+			// conversion internally.
+			result := proxyOllamaRequest(c, p, pol, routeCopy, inbound, originalBody, head, start, upstreamGroup)
+			if c.Writer.Written() || result.Terminal || result.Handled {
 				return
 			}
 			lastResult = result
@@ -222,51 +214,20 @@ func proxyRequest(c *gin.Context, p *pool.Picker, inbound config.Protocol, upstr
 			break
 		}
 
-		// --------------- Go upstream ---------------
-		result := proxyGoUpstream(c, p, routeCopy, inbound, head, originalBody, start, upstreamPath, currentUpstream, ui, upstreamsToTry, upstreamGroup)
-		if c.Writer.Written() {
-			return
-		}
-		if result.Terminal {
-			return
-		}
-		if result.Handled {
+		// --------------- Go/Zen upstream ---------------
+		result := proxyGoUpstream(c, p, pol, routeCopy, inbound, head, originalBody, start, upstreamPath, currentUpstream, ui, upstreamsToTry, upstreamGroup)
+		if c.Writer.Written() || result.Terminal || result.Handled {
 			return
 		}
 		lastResult = result
-		if result.Retryable {
+		if result.Retryable && ui+1 < len(upstreamsToTry) {
 			continue
 		}
 		break
 	}
 
-	// All upstreams failed. If the last upstream returned a real error response
-	// (not a synthetic 502), preserve its control headers (Retry-After,
-	// RateLimit-*, etc.) but use a generic error message for the body to avoid
-	// leaking provider/channel details. Representation headers (Content-Length,
-	// Content-Encoding, etc.) are deliberately NOT copied — they describe the
-	// upstream's body, not the replacement body we will write.
-	if lastResult.Response != nil {
-		copyControlHeaders(c, lastResult.Response)
-		_ = lastResult.Response.Body.Close()
-		writeOpenAIError(c, lastResult.Status, upstreamErrorType(lastResult.Status), genericUpstreamMessage(lastResult.Status))
-		return
-	}
-	if lastResult.Err != nil {
-		errType := lastResult.ErrorType
-		if errType == "" {
-			errType = "upstream_error"
-		}
-		writeOpenAIError(c, lastResult.Status, errType, genericUpstreamMessage(lastResult.Status))
-		return
-	}
-	// No upstream was ever attempted — all were skipped due to permission.
-	if !attemptedAny {
-		writeOpenAIError(c, http.StatusForbidden, "permission_denied",
-			"this token is not allowed to use any upstream group")
-		return
-	}
-	writeOpenAIError(c, http.StatusBadGateway, "upstream_error", genericUpstreamMessage(http.StatusBadGateway))
+	// All upstreams failed.
+	writeFailoverResult(c, lastResult, attemptedAny)
 }
 
 func uniqueUpstreams(upstreams []config.Upstream) []config.Upstream {
@@ -282,16 +243,43 @@ func uniqueUpstreams(upstreams []config.Upstream) []config.Upstream {
 	return out
 }
 
-// proxyGoUpstream handles a single Go upstream attempt, returning an
+// proxyGoUpstream handles a single Go/Zen upstream attempt, returning an
 // attemptResult. It does NOT write to the client directly — the outer
 // loop is the sole response writer.
-func proxyGoUpstream(c *gin.Context, p *pool.Picker, route config.ModelRoute,
+func proxyGoUpstream(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, route config.ModelRoute,
 	inbound config.Protocol, head requestHead, originalBody []byte, start time.Time,
 	upstreamPath string, currentUpstream config.Upstream, ui int, upstreamsToTry []config.Upstream,
 	upstreamGroup string) attemptResult {
 
+	// Plan exact channel endpoint and verify protocol compatibility before picking keys.
+	plan := router.PlanChannel(route, currentUpstream, inbound, "")
+	if !plan.Supported {
+		return attemptResult{
+			Status:    http.StatusUnprocessableEntity,
+			Err:       errors.New(plan.RejectReason),
+			ErrorType: "unsupported_protocol",
+			Retryable: ui+1 < len(upstreamsToTry),
+		}
+	}
+
+	upstreamProto := plan.TargetProtocol
+	if ce := protocol.PreflightCheck(route, currentUpstream, inbound, upstreamProto, originalBody); ce != nil {
+		return attemptResult{
+			Status:    ce.HTTPStatus,
+			Err:       ce,
+			ErrorType: ce.Code,
+			Retryable: ui+1 < len(upstreamsToTry),
+		}
+	}
+
+	// Record target reasoning_field hint for Chat encoding on response/stream return path.
+	if inbound == config.ProtocolChat {
+		c.Set(ctxReasoningFieldKey, route.TargetReasoningField(currentUpstream, config.ProtocolChat))
+	} else {
+		c.Set(ctxReasoningFieldKey, "")
+	}
+
 	// Build per-upstream body from the original inbound body.
-	upstreamProto := route.TargetProtocol(currentUpstream)
 	upstreamBody := buildUpstreamBody(originalBody, route, inbound, head, upstreamPath, upstreamProto, currentUpstream)
 	if upstreamBody == nil {
 		return attemptResult{
@@ -302,29 +290,37 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 		}
 	}
 
-	baseURL := config.BaseURLFor(currentUpstream)
-	// Use upstreamPathFor to ensure the URL path matches the target
-	// protocol, not the inbound path. This is critical for cross-protocol
-	// requests (e.g. inbound Messages → Go upstream speaking Chat).
-	target := baseURL + upstreamPathFor(upstreamProto)
-
-	attempts, err := p.PickAttempts(upstreamGroup)
-	if err != nil {
+	target := plan.TargetURL
+	if _, err := upstream.ValidateUpstreamURL(target); err != nil {
 		return attemptResult{
-			Status:    http.StatusServiceUnavailable,
+			Status:    http.StatusBadGateway,
 			Err:       err,
-			Retryable: ui+1 < len(upstreamsToTry),
+			Retryable: false,
 		}
 	}
 
+	attempts, pickErrRes := pickChannelAttempts(c, p, pol, route, upstreamGroup)
+	if pickErrRes != nil {
+		pickErrRes.Retryable = pickErrRes.Retryable && ui+1 < len(upstreamsToTry)
+		return *pickErrRes
+	}
+
+	realModel := route.TargetRealModel(currentUpstream)
+	if realModel == "" {
+		realModel = route.ID
+	}
+	rawSess := ""
+	if pol != nil {
+		rawSess = pol.rawSessionID
+	}
+	tracker := getAttemptTracker(c)
 	for i := range attempts {
 		key := &attempts[i]
 		p.MarkUsed(key.ID)
+		tracker.beginAttempt(upstreamProto, realModel)
 
 		// Create a fresh timeout context per key attempt so a timeout
 		// on one key does not poison the context for subsequent keys.
-		// Cancel immediately when this iteration ends (not deferred to
-		// function return) to avoid accumulating timers across keys.
 		ctx, cancel := upstreamRequestContext(c.Request.Context(), head.Stream)
 
 		req, err := http.NewRequestWithContext(ctx, c.Request.Method, target, bytes.NewReader(upstreamBody))
@@ -337,7 +333,7 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 				Retryable: false,
 			}
 		}
-		copyForwardHeaders(req.Header, c.Request.Header)
+		applyGatewayOutboundHeaders(req.Header, c.Request.Header, config.Get(), currentUpstream, upstreamProto, rawSess)
 		setContentLength(req, len(upstreamBody))
 		injectUpstreamAuth(req.Header, key.Value)
 
@@ -345,36 +341,36 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 		resp, err := upstreamClient.Do(req)
 		if err != nil {
 			cancel()
-			if status, _, message, ok := classifyProxyContextError(err); ok {
-				markAndLog(c, p, key, route, inbound, status, start, head.Stream, nil, message)
-				if status == statusClientClosedRequest {
-					return attemptResult{Terminal: true}
-				}
-				if i+1 < len(attempts) {
-					continue
-				}
+			cls := classifyUpstreamDoError(c.Request.Context(), err)
+			if cls.MarkKeyFail {
+				markKeyFailure(p, key, cls.Status, nil)
+			}
+			markAndLogWithOutcome(c, p, key, route, inbound, cls.Status, cls.OutcomeStatus, cls.ErrorType, start, head.Stream, nil, cls.Message)
+			if cls.Terminal && cls.Status == statusClientClosedRequest {
+				return attemptResult{Terminal: true}
+			}
+			if cls.OutcomeUnknown {
+				// Never replay ambiguous post-send timeouts to another key or fallback channel.
 				return attemptResult{
-					Status:    status,
+					Status:    cls.Status,
 					Err:       err,
-					Retryable: ui+1 < len(upstreamsToTry),
+					ErrorType: cls.ErrorType,
+					Retryable: false,
 				}
 			}
-			markKeyFailure(p, key, http.StatusBadGateway, nil)
-			lastErrMsg := "failed to reach upstream: " + err.Error()
-			markAndLog(c, p, key, route, inbound, http.StatusBadGateway, start, head.Stream, nil, lastErrMsg)
 			if i+1 < len(attempts) {
 				continue
 			}
 			return attemptResult{
-				Status:    http.StatusBadGateway,
+				Status:    cls.Status,
 				Err:       err,
+				ErrorType: cls.ErrorType,
 				Retryable: ui+1 < len(upstreamsToTry),
 			}
 		}
 
 		if shouldRetryWithNextKey(resp.StatusCode) && i+1 < len(attempts) {
-			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
-			_ = resp.Body.Close()
+			body, readErr := readUpstreamErrorBody(resp, maxErrorBodyRead)
 			cancel()
 			if readErr != nil {
 				markKeyFailure(p, key, resp.StatusCode, nil)
@@ -390,8 +386,7 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 		// of the key loop and try the next upstream. On the last upstream,
 		// preserve the status and headers but use a generic error message.
 		if shouldMarkUpstreamFailure(resp.StatusCode) {
-			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
-			_ = resp.Body.Close()
+			body, readErr := readUpstreamErrorBody(resp, maxErrorBodyRead)
 			cancel()
 			if readErr != nil {
 				markKeyFailure(p, key, resp.StatusCode, nil)
@@ -428,8 +423,7 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 		// (Retryable errors like 401/402/403/429/5xx were already handled
 		// above by shouldRetryWithNextKey/shouldMarkUpstreamFailure.)
 		if resp.StatusCode >= 400 {
-			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
-			_ = resp.Body.Close()
+			body, readErr := readUpstreamErrorBody(resp, maxErrorBodyRead)
 			cancel()
 			if readErr != nil {
 				markAndLog(c, p, key, route, inbound, resp.StatusCode, start, head.Stream, nil, readErr.Error())
@@ -455,7 +449,7 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 		// read. The handler closes resp.Body when done; cancel() is called
 		// after the handler returns.
 		var rr responseResult
-		if crossProtocol(route, inbound, head, currentUpstream) {
+		if plan.CrossProtocol && head.HasModel {
 			if head.Stream {
 				// Cross-protocol SSE streaming: do NOT buffer the full
 				// upstream body. Pre-read the first SSE event for
@@ -467,9 +461,8 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 				rr = proxyCrossProtocolStream(c, resp, inbound, upstreamProto, p, key, route, start)
 				cancel()
 			} else {
-				// Cross-protocol non-streaming: buffer full response.
-				responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxNonStreamBodyRead))
-				_ = resp.Body.Close()
+				// Cross-protocol non-streaming: buffer and decode safely.
+				responseBody, readErr := ReadUpstreamBody(resp, maxNonStreamBodyRead)
 				cancel()
 				if readErr != nil {
 					if isClientContextError(readErr) {
@@ -543,13 +536,6 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, route config.ModelRoute,
 	}
 }
 
-// crossProtocol reports whether the request needs cross-protocol conversion
-// for the given route. It is called per-upstream because each upstream may
-// speak a different protocol.
-func crossProtocol(route config.ModelRoute, inbound config.Protocol, head requestHead, currentUpstream config.Upstream) bool {
-	return head.HasModel && inbound != route.TargetProtocol(currentUpstream)
-}
-
 // buildUpstreamBody constructs the request body for a specific upstream,
 // starting from the original inbound body. This ensures each upstream gets
 // a fresh conversion from the original client body, not a body that was
@@ -568,7 +554,11 @@ func buildUpstreamBody(originalBody []byte, route config.ModelRoute, inbound con
 	// Cross-protocol conversion: if the inbound protocol differs from the
 	// upstream protocol, convert through the IR.
 	if head.HasModel && inbound != upstreamProto {
-		converted, err := protocol.ConvertRequest(inbound, upstreamProto, body)
+		converted, err := protocol.ConvertRequestWithOptions(inbound, upstreamProto, body, protocol.ConvertOptions{
+			ModelRoute:     route,
+			Upstream:       currentUpstream,
+			ReasoningField: route.TargetReasoningField(currentUpstream, upstreamProto),
+		})
 		if err != nil {
 			return nil
 		}
@@ -626,12 +616,15 @@ func setContentLength(req *http.Request, n int) {
 // stripping hop-by-hop and client auth headers.
 func copyForwardHeaders(dst, src http.Header) {
 	skip := map[string]bool{
-		"Authorization":   true,
-		"X-Api-Key":       true,
-		"Api-Key":         true,
-		"Content-Length":  true,
-		"Host":            true,
-		"Accept-Encoding": true,
+		"Authorization":    true,
+		"X-Api-Key":        true,
+		"Api-Key":          true,
+		"X-Goog-Api-Key":   true,
+		"Cookie":           true,
+		"Content-Length":   true,
+		"Content-Encoding": true,
+		"Host":             true,
+		"Accept-Encoding":  true,
 	}
 	for k, vs := range src {
 		if skip[http.CanonicalHeaderKey(k)] || isHopHeader(k) {
@@ -669,7 +662,7 @@ func markKeyFailure(p *pool.Picker, key *store.Key, status int, body []byte) {
 	if p == nil || key == nil {
 		return
 	}
-	p.MarkFailureWithQuota(key.ID, status, body, key.QuotaSnapshot)
+	p.MarkFailureWithQuota(key.ID, status, body, key.QuotaSnapshotJSON)
 }
 
 // isHopHeader reports whether a header should be stripped on proxy hop.

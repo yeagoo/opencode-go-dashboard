@@ -7,41 +7,25 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xb0or/opencode-GO/config"
+	"github.com/yeagoo/opencode-go-dashboard/config"
+	"github.com/yeagoo/opencode-go-dashboard/internal/netguard"
 )
-
-// ---------------------------------------------------------------------------
-// HTTP Client / Transport caching
-// ---------------------------------------------------------------------------
-//
-// Creating a new http.Client (with a new http.Transport) per key attempt
-// defeats connection keep-alive, causes excessive TLS handshakes, and
-// leaks idle connections that only get reclaimed by GC.  We cache clients
-// by normalised proxy URL so transports are reused across requests.
-//
-// A global "no-proxy" client is shared by all keys that have no ProxyURL.
-// Keys with a ProxyURL get one client per unique proxy address.
 
 var (
 	clientCacheMu sync.RWMutex
 	clientCache   = make(map[string]*http.Client)
 )
 
-// NewClient builds an *http.Client tuned for upstream LLM calls (streaming-
-// friendly: no response-body timeout, TLS compat enabled, large idle pool).
-// The returned client is shared across all callers that use no proxy.
+// NewClient returns the shared SSRF-hardened *http.Client without a custom proxy.
 func NewClient() *http.Client {
 	return NewClientForProxy("")
 }
 
-// NewClientForProxy returns a cached *http.Client that routes traffic
-// through the given proxyURL.  If proxyURL is empty, it falls back to the
-// environment proxy (http.ProxyFromEnvironment).  Clients are cached by
-// normalised proxy URL so connection pools are reused across requests.
+// NewClientForProxy returns a cached SSRF-hardened *http.Client for proxyURL.
+// Invalid/unsafe proxy URLs fail closed cleanly at dial/validation time.
 func NewClientForProxy(proxyURL string) *http.Client {
 	key := normaliseProxyKey(proxyURL)
 
-	// Fast path: read lock.
 	clientCacheMu.RLock()
 	if c, ok := clientCache[key]; ok {
 		clientCacheMu.RUnlock()
@@ -49,7 +33,6 @@ func NewClientForProxy(proxyURL string) *http.Client {
 	}
 	clientCacheMu.RUnlock()
 
-	// Slow path: write lock + double-check.
 	clientCacheMu.Lock()
 	defer clientCacheMu.Unlock()
 	if c, ok := clientCache[key]; ok {
@@ -60,8 +43,18 @@ func NewClientForProxy(proxyURL string) *http.Client {
 	return c
 }
 
-// CloseIdleConnections closes idle connections on all cached transports.
-// Called during graceful shutdown or config reload.
+// ValidateUpstreamURL validates an outbound target URL against the active SSRF policy.
+func ValidateUpstreamURL(rawURL string) (*url.URL, error) {
+	return config.Get().NetguardPolicy().ValidateUpstreamURL(rawURL)
+}
+
+// ValidateProxyURL validates an outbound proxy URL against the active SSRF policy.
+func ValidateProxyURL(proxyURL string) (*url.URL, error) {
+	return config.Get().NetguardPolicy().ValidateProxyURL(proxyURL)
+}
+
+// CloseIdleConnections closes idle connections and clears cached clients so
+// updated netguard/config policies apply cleanly.
 func CloseIdleConnections() {
 	clientCacheMu.Lock()
 	defer clientCacheMu.Unlock()
@@ -70,33 +63,49 @@ func CloseIdleConnections() {
 			t.CloseIdleConnections()
 		}
 	}
+	clientCache = make(map[string]*http.Client)
 }
 
 func normaliseProxyKey(proxyURL string) string {
 	if proxyURL == "" {
 		return "__no_proxy__"
 	}
-	// Normalise: parse and re-encode to get a canonical form.
 	u, err := url.Parse(proxyURL)
 	if err != nil {
-		return proxyURL // fall back to raw string
+		return proxyURL
 	}
 	return u.String()
 }
 
 func newClientWithProxy(proxyURL string) *http.Client {
+	policy := config.Get().NetguardPolicy()
+	if _, err := netguard.Default().ValidateProxyURL(proxyURL); proxyURL != "" && err != nil {
+		// Force deterministic rejection on use rather than silently bypassing SSRF check.
+		return &http.Client{
+			Timeout: 0,
+			Transport: errorTransport{
+				err: err,
+			},
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+
 	var proxyFunc func(*http.Request) (*url.URL, error)
 	if proxyURL != "" {
 		proxyFunc = func(r *http.Request) (*url.URL, error) {
-			return url.Parse(proxyURL)
+			return policy.ValidateProxyURL(proxyURL)
 		}
 	} else {
 		proxyFunc = http.ProxyFromEnvironment
 	}
+
 	return &http.Client{
 		Timeout: 0,
 		Transport: &http.Transport{
-			Proxy: proxyFunc,
+			Proxy:       proxyFunc,
+			DialContext: policy.DialContext(),
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
 			},
@@ -108,6 +117,14 @@ func newClientWithProxy(proxyURL string) *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+type errorTransport struct {
+	err error
+}
+
+func (e errorTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, e.err
 }
 
 // Timeout returns the configured upstream timeout for non-streaming request

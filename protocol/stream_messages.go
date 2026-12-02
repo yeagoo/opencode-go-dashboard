@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -9,49 +8,25 @@ import (
 )
 
 // MessagesStreamDecoder reads an Anthropic Messages SSE stream and emits
-// IRStreamEvents via the callback.  Anthropic SSE lines are of the form:
-//
-//	event: <type>\n
-//	data: <json>\n\n
-//
-// We ignore the event: line and parse the JSON from data: instead (the JSON
-// already contains the "type" field).
-//
-// P0-1: tracks whether a terminal event was seen (message_stop). If EOF is
-// reached without it, the decoder returns io.ErrUnexpectedEOF so the caller
-// does NOT call onComplete (which would synthesize a fake message_stop).
+// IRStreamEvents via the callback.
 func MessagesStreamDecoder(r io.Reader, onEvent func(*IRStreamEvent) error) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 256*1024), 256*1024)
 	terminalSeen := false
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	err := decodeSSEDataFrames(r, func(_ string, payload []byte) (bool, error) {
+		ev, decErr := DecodeMessagesStreamEvent(payload)
+		if decErr != nil {
+			return false, fmt.Errorf("messages stream: malformed data payload: %w", decErr)
 		}
-		if !bytes.HasPrefix(line, []byte("data: ")) {
-			continue
-		}
-		payload := bytes.TrimSpace(line[6:])
-		if len(payload) == 0 {
-			continue
-		}
-		ev, err := DecodeMessagesStreamEvent(payload)
-		if err != nil {
-			// P0-2/P0-3: a malformed data: payload is a decoder error.
-			return fmt.Errorf("messages stream: malformed data payload: %w", err)
-		}
-		if err := onEvent(ev); err != nil {
-			return err
+		if cbErr := onEvent(ev); cbErr != nil {
+			return false, cbErr
 		}
 		if ev.Type == "message_stop" {
 			terminalSeen = true
 		}
-	}
-	if err := scanner.Err(); err != nil {
+		return false, nil
+	})
+	if err != nil {
 		return err
 	}
-	// P0-1: clean EOF without message_stop → unexpected EOF.
 	if !terminalSeen {
 		return io.ErrUnexpectedEOF
 	}

@@ -2,65 +2,31 @@ package api
 
 import (
 	"net/http"
-	"sync"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/xb0or/opencode-GO/store"
+	"github.com/yeagoo/opencode-go-dashboard/store"
 )
 
-// rateLimiter is a per-token sliding-window rate limiter.
-// Each token is allowed `RateLimit` requests per minute (0 = unlimited).
 type rateLimiter struct {
-	mu      sync.Mutex
-	windows map[uint]*window // token ID -> sliding window
-}
-
-type window struct {
-timestamps []time.Time
-limit      int
+	inner *SlidingWindowLimiter
 }
 
 func newRateLimiter() *rateLimiter {
-	return &rateLimiter{
-		windows: make(map[uint]*window),
-	}
+	return &rateLimiter{inner: NewSlidingWindowLimiter(time.Minute)}
 }
 
-// allow reports whether the token is within its rate limit.
+// allow always evaluates against the live tok.RateLimitRPM value so dynamic
+// admin updates take effect immediately without stale window limits.
 func (rl *rateLimiter) allow(tok *store.Token) bool {
-	if tok.RateLimit <= 0 {
-		return true // unlimited
+	if tok == nil || tok.RateLimitRPM <= 0 {
+		return true
 	}
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	w, ok := rl.windows[tok.ID]
-	if !ok {
-		w = &window{limit: tok.RateLimit}
-		rl.windows[tok.ID] = w
-	}
-
-	now := time.Now()
-	cutoff := now.Add(-time.Minute)
-
-	// Purge expired timestamps.
-	valid := w.timestamps[:0]
-	for _, t := range w.timestamps {
-		if t.After(cutoff) {
-			valid = append(valid, t)
-		}
-	}
-	w.timestamps = valid
-
-	if len(w.timestamps) >= w.limit {
-		return false
-	}
-	w.timestamps = append(w.timestamps, now)
-	return true
+	return rl.inner.Allow("tok:"+strconv.FormatUint(uint64(tok.ID), 10), tok.RateLimitRPM)
 }
 
-// RateLimitMiddleware returns a Gin middleware that enforces per-token rate limits.
+// RateLimitMiddleware returns a Gin middleware that enforces per-token RPM limits.
 func RateLimitMiddleware() gin.HandlerFunc {
 	rl := newRateLimiter()
 	return func(c *gin.Context) {

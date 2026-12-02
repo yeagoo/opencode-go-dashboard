@@ -1,0 +1,334 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/yeagoo/opencode-go-dashboard/config"
+	"github.com/yeagoo/opencode-go-dashboard/pool"
+	"github.com/yeagoo/opencode-go-dashboard/protocol"
+	"github.com/yeagoo/opencode-go-dashboard/store"
+)
+
+const (
+	ctxPolicyKey         = "_gw_policy"
+	ctxAttemptTrackerKey = "_gw_attempt_tracker"
+	ctxSessionOptsKey    = "_gw_session_opts"
+	ctxReasoningFieldKey = "_gw_reasoning_field"
+)
+
+type requestPolicyContext struct {
+	tok            *store.Token
+	rawSessionID   string
+	sessionSource  string
+	stateful       bool
+	statefulReason string
+	prevResponseID string
+}
+
+func extractRequestPolicyContext(c *gin.Context, inbound config.Protocol, rawBody []byte) *requestPolicyContext {
+	pol := &requestPolicyContext{}
+	if tokAny, exists := c.Get("token"); exists {
+		if tok, ok := tokAny.(*store.Token); ok {
+			pol.tok = tok
+		}
+	}
+	pol.rawSessionID, pol.sessionSource = pool.ExtractClientSessionID(c.Request.Header, rawBody)
+	pol.stateful, pol.statefulReason = protocol.HasStatefulConstraint(inbound, rawBody)
+	if inbound == config.ProtocolResponses && len(rawBody) > 0 {
+		var probe struct {
+			PreviousResponseID string `json:"previous_response_id"`
+		}
+		if json.Unmarshal(rawBody, &probe) == nil {
+			pol.prevResponseID = strings.TrimSpace(probe.PreviousResponseID)
+		}
+	}
+	c.Set(ctxPolicyKey, pol)
+	return pol
+}
+
+func checkModelAccessPolicy(c *gin.Context, pol *requestPolicyContext, route config.ModelRoute) bool {
+	if pol == nil || pol.tok == nil {
+		return true
+	}
+	if len(pol.tok.AllowedModels) == 0 {
+		return true
+	}
+	if pool.ModelAllowed(pol.tok, route.ID) {
+		return true
+	}
+	if route.CanonicalID != "" && pool.ModelAllowed(pol.tok, route.CanonicalID) {
+		return true
+	}
+	releaseReservedRequest(c)
+	writeOpenAIError(c, http.StatusForbidden, "model_not_allowed",
+		"this token is not allowed to use model: "+route.ID)
+	return false
+}
+
+// checkChannelPolicy checks group access, PAYG fallback guard (go -> zen), and UTC daily cost budget.
+// It returns (allowed, skipAsPermissionDenied, policyFailureResult).
+func checkChannelPolicy(pol *requestPolicyContext, ui int, u config.Upstream, group string) (allowed bool, permDenied bool, policyErr *attemptResult) {
+	if pol == nil || pol.tok == nil {
+		return true, false, nil
+	}
+	if !pool.GroupAllowed(pol.tok, group) {
+		return false, true, nil
+	}
+	if ui > 0 && u == config.UpstreamZen && !pol.tok.AllowPaygFallback {
+		return false, false, &attemptResult{
+			Status:    http.StatusForbidden,
+			Err:       errors.New("PAYG fallback to zen channel is disabled for this token"),
+			ErrorType: "payg_fallback_disabled",
+			Retryable: true,
+		}
+	}
+	if u == config.UpstreamZen && pol.tok.DailyCostLimitNano != nil && *pol.tok.DailyCostLimitNano > 0 {
+		spent := store.TokenDailySpendNano(pol.tok.ID, time.Now().UTC())
+		if spent >= *pol.tok.DailyCostLimitNano {
+			return false, false, &attemptResult{
+				Status:    http.StatusTooManyRequests,
+				Err:       errors.New("daily UTC cost limit exceeded for this token"),
+				ErrorType: "daily_cost_limit_exceeded",
+				Retryable: true,
+			}
+		}
+	}
+	return true, false, nil
+}
+
+func pickChannelAttempts(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, route config.ModelRoute, group string) ([]store.Key, *attemptResult) {
+	var tokenID uint
+	var rawSess, prevResp, statefulReason string
+	if pol != nil {
+		if pol.tok != nil {
+			tokenID = pol.tok.ID
+		}
+		rawSess = pol.rawSessionID
+		prevResp = pol.prevResponseID
+		statefulReason = pol.statefulReason
+	}
+	opts := pool.SessionPickOptions{
+		TokenID:            tokenID,
+		ChannelOrGroup:     group,
+		RouteID:            route.ID,
+		RawSessionID:       rawSess,
+		PreviousResponseID: prevResp,
+		StatefulReason:     statefulReason,
+	}
+	attempts, sessHash, err := p.ResolveSessionAttempts(opts)
+	if sessHash != "" {
+		if t := getAttemptTracker(c); t != nil {
+			t.sessionIDHash = sessHash
+		}
+	}
+	if err != nil {
+		if errors.Is(err, pool.ErrStateLockedKeyUnavailable) {
+			return nil, &attemptResult{
+				Status:    http.StatusConflict,
+				Err:       err,
+				ErrorType: "session_state_locked",
+				Retryable: false,
+			}
+		}
+		return nil, &attemptResult{
+			Status:    http.StatusServiceUnavailable,
+			Err:       err,
+			Retryable: true,
+		}
+	}
+	c.Set(ctxSessionOptsKey, opts)
+	return attempts, nil
+}
+
+var preservedHarnessPrefixes = []string{
+	"opencode",
+	"claude",
+	"codex",
+	"hermes",
+	"pi",
+	"cursor",
+	"windsurf",
+	"cline",
+	"roo",
+	"anthropic",
+	"openai",
+}
+
+func isGenericOrEmptyUA(ua string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(ua))
+	if trimmed == "" || strings.HasPrefix(trimmed, "go-http-client") {
+		return true
+	}
+	return false
+}
+
+func isPreservedHarnessUA(ua string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(ua))
+	for _, p := range preservedHarnessPrefixes {
+		if strings.Contains(trimmed, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyGatewayOutboundHeaders copies safe client headers while enforcing UA and
+// protocol-appropriate session compliance.
+func applyGatewayOutboundHeaders(dst, src http.Header, cfg *config.Config, upstream config.Upstream, proto config.Protocol, rawSessionID string) {
+	copyForwardHeaders(dst, src)
+
+	inUA := src.Get("User-Agent")
+	if isPreservedHarnessUA(inUA) {
+		dst.Set("User-Agent", inUA)
+	} else if isGenericOrEmptyUA(inUA) && cfg != nil && cfg.InjectMissingUA && strings.TrimSpace(cfg.GatewayUA) != "" {
+		dst.Set("User-Agent", strings.TrimSpace(cfg.GatewayUA))
+	}
+
+	// Embeddings and Decisions never have synthetic x-opencode-session forced upon them.
+	if proto == config.ProtocolEmbeddings || proto == config.ProtocolSystemOne {
+		return
+	}
+
+	// OpenCode Go/Zen Google Gemini endpoints reject requests without x-opencode-session.
+	if proto == config.ProtocolGenerateContent && (upstream == config.UpstreamGo || upstream == config.UpstreamZen) {
+		if strings.TrimSpace(dst.Get("x-opencode-session")) == "" {
+			if strings.TrimSpace(rawSessionID) != "" {
+				dst.Set("x-opencode-session", strings.TrimSpace(rawSessionID))
+			} else {
+				dst.Set("x-opencode-session", "gw-session")
+			}
+		}
+	}
+}
+
+type doErrorClassification struct {
+	Status         int
+	ErrorType      string
+	OutcomeStatus  string
+	Message        string
+	OutcomeUnknown bool
+	Terminal       bool
+	MarkKeyFail    bool
+}
+
+func isDialBeforeWriteError(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Op == "dial"
+	}
+	return false
+}
+
+// classifyUpstreamDoError distinguishes client cancellation, post-send timeout/unknown
+// outcomes (which MUST NOT be replayed), and pre-send dial failures.
+func classifyUpstreamDoError(parentCtx context.Context, err error) doErrorClassification {
+	if parentCtx != nil && errors.Is(parentCtx.Err(), context.Canceled) {
+		return doErrorClassification{
+			Status:        statusClientClosedRequest,
+			ErrorType:     "client_closed_request",
+			OutcomeStatus: store.OutcomeError,
+			Message:       "client canceled request",
+			Terminal:      true,
+		}
+	}
+	if errors.Is(err, context.Canceled) {
+		return doErrorClassification{
+			Status:        statusClientClosedRequest,
+			ErrorType:     "client_closed_request",
+			OutcomeStatus: store.OutcomeError,
+			Message:       "client canceled request",
+			Terminal:      true,
+		}
+	}
+	var netErr net.Error
+	isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout() && !isDialBeforeWriteError(err))
+	if isTimeout {
+		return doErrorClassification{
+			Status:         http.StatusGatewayTimeout,
+			ErrorType:      "upstream_timeout",
+			OutcomeStatus:  store.OutcomeUnknown,
+			Message:        "upstream request timed out (outcome unknown; not replayed)",
+			OutcomeUnknown: true,
+			Terminal:       true,
+			MarkKeyFail:    false,
+		}
+	}
+	return doErrorClassification{
+		Status:        http.StatusBadGateway,
+		ErrorType:     "upstream_error",
+		OutcomeStatus: store.OutcomeError,
+		Message:       "failed to reach upstream: " + err.Error(),
+		MarkKeyFail:   true,
+	}
+}
+
+func bindSuccessfulSession(c *gin.Context, p *pool.Picker, key *store.Key, inbound config.Protocol, body []byte) {
+	if c == nil || p == nil || key == nil || key.ID == 0 {
+		return
+	}
+	optsAny, ok := c.Get(ctxSessionOptsKey)
+	if !ok {
+		return
+	}
+	opts, ok := optsAny.(pool.SessionPickOptions)
+	if !ok {
+		return
+	}
+	p.BindSession(opts, key.ID)
+
+	if inbound == config.ProtocolResponses && len(body) > 0 {
+		if respID := extractResponseIDFromBody(body); respID != "" {
+			p.BindResponseID(opts.TokenID, opts.ChannelOrGroup, respID, key.ID)
+		}
+	}
+}
+
+func extractResponseIDFromBody(body []byte) string {
+	var top struct {
+		ID       string `json:"id"`
+		Response *struct {
+			ID string `json:"id"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(body, &top) == nil {
+		if top.ID != "" {
+			return top.ID
+		}
+		if top.Response != nil && top.Response.ID != "" {
+			return top.Response.ID
+		}
+	}
+	// Fallback: scan SSE data lines (e.g. response.created / response.completed events).
+	for _, rawLine := range strings.Split(string(body), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var ev struct {
+			ID       string `json:"id"`
+			Response *struct {
+				ID string `json:"id"`
+			} `json:"response"`
+		}
+		if json.Unmarshal([]byte(payload), &ev) == nil {
+			if ev.Response != nil && ev.Response.ID != "" {
+				return ev.Response.ID
+			}
+			if ev.ID != "" {
+				return ev.ID
+			}
+		}
+	}
+	return ""
+}

@@ -1,165 +1,185 @@
 package store
 
 import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/xb0or/opencode-GO/config"
+	"github.com/yeagoo/opencode-go-dashboard/config"
 )
 
-// TestP1_1_TryReserveRequestDBError verifies that TryReserveRequest returns
-// (false, err) — not (false, nil) — when the database is unavailable, so the
-// middleware can distinguish "DB broken" (→ 503) from "quota exhausted" (→ 403).
-func TestP1_1_TryReserveRequestDBError(t *testing.T) {
-	if err := InitForTest("file:p11_store_dberr?mode=memory&cache=shared"); err != nil {
-		t.Fatalf("init test db: %v", err)
-	}
-
-	// Create a token with MaxRequests > 0 so TryReserveRequest hits the DB.
-	tok := Token{
-		Token:       "test-dberr-token",
-		Name:        "test-dberr",
-		Enabled:     true,
-		MaxRequests: 10,
-	}
-	if err := DB().Create(&tok).Error; err != nil {
-		t.Fatalf("create token: %v", err)
-	}
-
-	// Close the underlying SQL connection so the next DB op fails.
-	sqlDB, err := DB().DB()
-	if err != nil {
-		t.Fatalf("get sql.DB: %v", err)
-	}
-	_ = sqlDB.Close()
-
-	reserved, err := TryReserveRequest(tok.ID)
-	if reserved {
-		t.Error("expected reserved=false when DB is closed, got true")
-	}
-	if err == nil {
-		t.Error("expected a non-nil error when DB is closed, got nil — " +
-			"middleware cannot distinguish DB error from quota exhaustion")
-	}
-}
-
-// TestP1_1_TryReserveRequestUnlimitedNoWrite verifies that a token with
-// MaxRequests <= 0 returns (true, nil) without any DB write, so unlimited
-// tokens don't generate a write transaction per request.
-func TestP1_1_TryReserveRequestUnlimitedNoWrite(t *testing.T) {
-	if err := InitForTest("file:p11_store_unlimited?mode=memory&cache=shared"); err != nil {
-		t.Fatalf("init test db: %v", err)
-	}
-
-	tok := Token{
-		Token:       "test-unlimited-token",
-		Name:        "test-unlimited",
-		Enabled:     true,
-		MaxRequests: 0, // unlimited
-	}
-	if err := DB().Create(&tok).Error; err != nil {
-		t.Fatalf("create token: %v", err)
-	}
-
-	for i := 0; i < 5; i++ {
-		reserved, err := TryReserveRequest(tok.ID)
-		if err != nil {
-			t.Fatalf("call %d: unexpected error: %v", i, err)
-		}
-		if !reserved {
-			t.Fatalf("call %d: unlimited token should always be reserved", i)
-		}
-	}
-
-	// requests_used must remain 0 — no DB writes for unlimited tokens.
-	var refreshed Token
-	if err := DB().First(&refreshed, tok.ID).Error; err != nil {
-		t.Fatalf("reload token: %v", err)
-	}
-	if refreshed.RequestsUsed != 0 {
-		t.Errorf("unlimited token requests_used = %d, want 0", refreshed.RequestsUsed)
-	}
-}
-
-// TestP1_1_TryReserveRequestQuotaExhausted verifies that once requests_used
-// reaches MaxRequests, TryReserveRequest returns (false, nil) — quota
-// exhausted, not a DB error.
-func TestP1_1_TryReserveRequestQuotaExhausted(t *testing.T) {
-	if err := InitForTest("file:p11_store_quota?mode=memory&cache=shared"); err != nil {
-		t.Fatalf("init test db: %v", err)
-	}
-
-	tok := Token{
-		Token:       "test-quota-token",
-		Name:        "test-quota",
-		Enabled:     true,
-		MaxRequests: 2,
-	}
-	if err := DB().Create(&tok).Error; err != nil {
-		t.Fatalf("create token: %v", err)
-	}
-
-	// First two requests succeed.
-	for i := 0; i < 2; i++ {
-		reserved, err := TryReserveRequest(tok.ID)
-		if err != nil {
-			t.Fatalf("call %d: unexpected error: %v", i, err)
-		}
-		if !reserved {
-			t.Fatalf("call %d: expected reserved=true (under cap)", i)
-		}
-	}
-
-	// Third request must be rejected with (false, nil) — quota exhausted.
-	reserved, err := TryReserveRequest(tok.ID)
-	if err != nil {
-		t.Fatalf("quota exhaustion must return nil error, got: %v", err)
-	}
-	if reserved {
-		t.Error("expected reserved=false when quota exhausted, got true")
-	}
-
-	// requests_used must be exactly 2 (at the cap).
-	var refreshed Token
-	if err := DB().First(&refreshed, tok.ID).Error; err != nil {
-		t.Fatalf("reload token: %v", err)
-	}
-	if refreshed.RequestsUsed != 2 {
-		t.Errorf("requests_used = %d, want 2", refreshed.RequestsUsed)
-	}
-}
-
-func TestReplaceModelRoutesRollsBackOnInsertFailure(t *testing.T) {
-	if err := InitForTest("file:replace_model_routes_rollback?mode=memory&cache=shared"); err != nil {
-		t.Fatalf("init test db: %v", err)
-	}
-	original := NewModelRouteRow(config.ModelRoute{
-		ID:        "original",
-		Name:      "Original",
-		Upstream:  config.UpstreamGo,
-		Upstreams: []config.Upstream{config.UpstreamGo},
-		Protocol:  config.ProtocolChat,
-		RealModel: "original",
-		Group:     "go",
-		Status:    config.ModelStatusPtr(config.ModelStatusEnabled),
+func TestStoreWALEncryptionTokensConcurrencyAndRetention(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "gateway.db")
+	config.ResetForTest(&config.Config{
+		DBPath:             dbPath,
+		AdminPassword:      "strong-test-password",
+		JWTSecret:          "0123456789abcdef0123456789abcdef",
+		UsageRetentionDays: 30,
+		UsageMaxRows:       5,
+		UsageLogQueueSize:  64,
 	})
-	if err := SaveModelRoute(&original); err != nil {
-		t.Fatalf("seed original route: %v", err)
+	defer config.ResetForTest(nil)
+
+	if err := Init(); err != nil {
+		t.Fatalf("store.Init failed: %v", err)
+	}
+	defer func() { _ = Close() }()
+
+	if err := CheckReady(context.Background()); err != nil {
+		t.Fatalf("CheckReady failed: %v", err)
 	}
 
-	duplicateA := original
-	duplicateA.ID = "duplicate"
-	duplicateA.RealModel = "duplicate-a"
-	duplicateB := duplicateA
-	duplicateB.RealModel = "duplicate-b"
-	if err := ReplaceModelRoutes([]ModelRouteRow{duplicateA, duplicateB}); err == nil {
-		t.Fatal("duplicate primary keys should make replacement fail")
+	var mode string
+	if err := getReadDB().QueryRow(`PRAGMA journal_mode;`).Scan(&mode); err != nil {
+		t.Fatalf("query journal_mode: %v", err)
+	}
+	if mode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", mode)
 	}
 
-	rows, err := LoadModelRoutes()
+	// Keys: encrypted on disk, same plaintext allowed across different channels, blocked within same channel.
+	secret := "sk-upstream-super-secret-value-12345"
+	kGo, err := CreateKey(CreateKeyInput{Channel: "go", QuotaScope: "ws-1", Value: secret, Label: "go-1"})
 	if err != nil {
-		t.Fatalf("load rows after rollback: %v", err)
+		t.Fatalf("CreateKey go failed: %v", err)
 	}
-	if len(rows) != 1 || rows[0].ID != "original" {
-		t.Fatalf("original catalog was not restored by rollback: %#v", rows)
+	if kGo.Value != secret {
+		t.Fatalf("expected decrypted Value in memory")
+	}
+	if _, err := CreateKey(CreateKeyInput{Channel: "zen", QuotaScope: "ws-1", Value: secret, Label: "zen-1"}); err != nil {
+		t.Fatalf("expected same secret allowed across channels: %v", err)
+	}
+	if _, err := CreateKey(CreateKeyInput{Channel: "go", Value: secret}); err == nil {
+		t.Fatalf("expected duplicate secret rejected within same channel")
+	}
+
+	var rawCipher string
+	if err := getReadDB().QueryRow(`SELECT value_ciphertext FROM keys WHERE id = ?`, kGo.ID).Scan(&rawCipher); err != nil {
+		t.Fatalf("read ciphertext failed: %v", err)
+	}
+	if rawCipher == secret {
+		t.Fatalf("ciphertext matches plaintext!")
+	}
+
+	// Reloading config snapshot must NOT wipe live runtime cooldowns.
+	until := time.Now().UTC().Add(5 * time.Minute)
+	SetKeyFailure(kGo.ID, 3, &until)
+	if _, err := UpdateKey(kGo.ID, UpdateKeyInput{Label: ptrStr("go-1-renamed")}); err != nil {
+		t.Fatalf("UpdateKey failed: %v", err)
+	}
+	reloaded, err := GetKeyByID(kGo.ID)
+	if err != nil {
+		t.Fatalf("GetKeyByID failed: %v", err)
+	}
+	if reloaded.CooldownUntil == nil || reloaded.FailCount != 3 || reloaded.Label != "go-1-renamed" {
+		t.Fatalf("runtime state clobbered by config reload: %+v", reloaded)
+	}
+
+	// Tokens: plaintext NOT stored in DB; TryReserveRequest is strictly atomic under concurrency.
+	tok, rawTok, err := CreateToken(CreateTokenInput{
+		Name:        "capped",
+		MaxRequests: 3,
+	})
+	if err != nil {
+		t.Fatalf("CreateToken failed: %v", err)
+	}
+	var hmacCol string
+	if err := getReadDB().QueryRow(`SELECT token_hmac FROM tokens WHERE id = ?`, tok.ID).Scan(&hmacCol); err != nil {
+		t.Fatalf("read token_hmac failed: %v", err)
+	}
+	if hmacCol == rawTok || len(hmacCol) != 64 {
+		t.Fatalf("expected 64-char HMAC in DB, got %q", hmacCol)
+	}
+	if found := FindTokenByRaw(rawTok); found == nil || found.ID != tok.ID {
+		t.Fatalf("FindTokenByRaw failed for valid token")
+	}
+
+	var granted atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, rErr := TryReserveRequest(tok.ID)
+			if rErr != nil {
+				t.Errorf("TryReserveRequest error: %v", rErr)
+				return
+			}
+			if ok {
+				granted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := granted.Load(); got != 3 {
+		t.Fatalf("concurrent TryReserveRequest granted %d slots, want exact 3", got)
+	}
+
+	// Async usage flush + max_rows retention prune.
+	cost := int64(2_500_000)
+	for i := 0; i < 8; i++ {
+		RecordUsageAsync(UsageLog{
+			RequestID:      fmt.Sprintf("req-%d", i),
+			TokenID:        tok.ID,
+			TokenName:      tok.Name,
+			FinalChannel:   "go",
+			FinalKeyID:     kGo.ID,
+			Model:          "glm-5.3",
+			StatusCode:     200,
+			ActualCostNano: &cost,
+		}, []RequestAttempt{{
+			AttemptNo:     1,
+			Channel:       "go",
+			KeyID:         kGo.ID,
+			StatusCode:    200,
+			OutcomeStatus: OutcomeSuccess,
+		}})
+	}
+	FlushUsageLogs(context.Background())
+
+	if gotSpend := TokenDailySpendNano(tok.ID, time.Now().UTC()); gotSpend != 8*cost {
+		t.Fatalf("daily spend = %d, want %d", gotSpend, 8*cost)
+	}
+	if deleted, err := PruneUsageLogs(context.Background()); err != nil || deleted != 3 {
+		t.Fatalf("PruneUsageLogs deleted=%d err=%v, want deleted=3", deleted, err)
 	}
 }
+
+func TestArchiveLegacyUnversionedDB(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.db")
+
+	// Simulate an unversioned v1 DB file with an old table.
+	pdb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	if _, err := pdb.Exec(`CREATE TABLE keys (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO keys(value) VALUES ('old');`); err != nil {
+		t.Fatalf("seed legacy table: %v", err)
+	}
+	_ = pdb.Close()
+
+	if err := InitForTest(dbPath); err != nil {
+		t.Fatalf("InitForTest on legacy DB failed: %v", err)
+	}
+	defer func() { _ = Close() }()
+
+	matches, err := filepath.Glob(filepath.Join(dir, "legacy.db.v1-*.bak"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected legacy archive backup, got matches=%v err=%v", matches, err)
+	}
+
+	fi, err := os.Stat(dbPath)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 file permissions on new DB, err=%v mode=%v", err, fi.Mode().Perm())
+	}
+}
+
+func ptrStr(s string) *string { return &s }

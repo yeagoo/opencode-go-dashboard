@@ -3,27 +3,31 @@ package protocol
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // ──────────────────────── OpenAI Chat Completions ────────────────────
 
 // ChatRequest is the wire format for POST /v1/chat/completions.
 type ChatRequest struct {
-	Model       string          `json:"model"`
-	Messages    []ChatMessage   `json:"messages"`
-	Temperature *float64        `json:"temperature,omitempty"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Stream      bool            `json:"stream,omitempty"`
-	Tools       []ChatTool      `json:"tools,omitempty"`
-	ToolChoice  json.RawMessage `json:"tool_choice,omitempty"`
-	TopP        *float64        `json:"top_p,omitempty"`
-	Stop        []string        `json:"stop,omitempty"`
+	Model          string          `json:"model"`
+	Messages       []ChatMessage   `json:"messages"`
+	Temperature    *float64        `json:"temperature,omitempty"`
+	MaxTokens      int             `json:"max_tokens,omitempty"`
+	Stream         bool            `json:"stream,omitempty"`
+	Tools          []ChatTool      `json:"tools,omitempty"`
+	ToolChoice     json.RawMessage `json:"tool_choice,omitempty"`
+	TopP           *float64        `json:"top_p,omitempty"`
+	Stop           []string        `json:"stop,omitempty"`
+	PromptCacheKey string          `json:"prompt_cache_key,omitempty"`
 }
 
 type ChatMessage struct {
 	Role             string         `json:"role"`
 	Content          any            `json:"content,omitempty"` // string | []ChatContent
 	ReasoningContent *string        `json:"reasoning_content,omitempty"`
+	Reasoning        *string        `json:"reasoning,omitempty"`
+	ReasoningText    *string        `json:"reasoning_text,omitempty"`
 	Name             string         `json:"name,omitempty"`
 	ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string         `json:"tool_call_id,omitempty"`
@@ -118,13 +122,14 @@ func DecodeChatRequest(data []byte) (*IRRequest, error) {
 		return nil, fmt.Errorf("chat: decode request: %w", err)
 	}
 	ir := &IRRequest{
-		Model:       req.Model,
-		Temperature: req.Temperature,
-		MaxTokens:   req.MaxTokens,
-		Stream:      req.Stream,
-		ToolChoice:  req.ToolChoice,
-		TopP:        req.TopP,
-		Stop:        req.Stop,
+		Model:          req.Model,
+		Temperature:    req.Temperature,
+		MaxTokens:      req.MaxTokens,
+		Stream:         req.Stream,
+		ToolChoice:     req.ToolChoice,
+		TopP:           req.TopP,
+		Stop:           req.Stop,
+		PromptCacheKey: req.PromptCacheKey,
 	}
 	for _, m := range req.Messages {
 		ir.Messages = append(ir.Messages, chatMsgToIR(m))
@@ -148,13 +153,14 @@ func EncodeChatRequest(ir *IRRequest) ([]byte, error) {
 	tools := cleanIRTools(ir.Tools)
 	includeEmptyReasoning := chatModelRequiresReasoningContent(ir.Model)
 	req := ChatRequest{
-		Model:       ir.Model,
-		Temperature: ir.Temperature,
-		MaxTokens:   ir.MaxTokens,
-		Stream:      ir.Stream,
-		ToolChoice:  normalizeToolChoiceForChat(ir.ToolChoice, tools),
-		TopP:        ir.TopP,
-		Stop:        ir.Stop,
+		Model:          ir.Model,
+		Temperature:    ir.Temperature,
+		MaxTokens:      ir.MaxTokens,
+		Stream:         ir.Stream,
+		ToolChoice:     normalizeToolChoiceForChat(ir.ToolChoice, tools),
+		TopP:           ir.TopP,
+		Stop:           ir.Stop,
+		PromptCacheKey: ir.PromptCacheKey,
 	}
 	// Chat-compatible APIs require system/developer instructions to be outside
 	// assistant tool_call -> tool result runs. Fold system-like messages from any
@@ -177,7 +183,7 @@ func EncodeChatRequest(ir *IRRequest) ([]byte, error) {
 		req.Messages = append(req.Messages, ChatMessage{Role: "system", Content: instructions})
 	}
 	for _, m := range normalizeChatHistory(chatHistory) {
-		req.Messages = append(req.Messages, irMsgToChatWithReasoning(m, includeEmptyReasoning))
+		req.Messages = append(req.Messages, irMsgToChatWithOptions(m, includeEmptyReasoning, ir.ReasoningField))
 	}
 	for _, t := range tools {
 		req.Tools = append(req.Tools, ChatTool{
@@ -225,6 +231,11 @@ func DecodeChatResponse(data []byte) (*IRResponse, error) {
 
 // EncodeChatResponse serializes an IR response into Chat Completions wire format.
 func EncodeChatResponse(ir *IRResponse) ([]byte, error) {
+	return EncodeChatResponseWithOptions(ir, "")
+}
+
+// EncodeChatResponseWithOptions serializes an IR response with an explicit reasoning_field target.
+func EncodeChatResponseWithOptions(ir *IRResponse, reasoningField string) ([]byte, error) {
 	resp := ChatResponse{
 		ID:      ir.ID,
 		Object:  "chat.completion",
@@ -243,7 +254,7 @@ func EncodeChatResponse(ir *IRResponse) ([]byte, error) {
 	for _, ch := range ir.Choices {
 		cc := ChatChoice{Index: ch.Index, FinishReason: normalizeChatFinishReason(ch.FinishReason)}
 		if ch.Message != nil {
-			cc.Message = irMsgToChat(*ch.Message)
+			cc.Message = irMsgToChatWithOptions(*ch.Message, false, reasoningField)
 		}
 		resp.Choices = append(resp.Choices, cc)
 	}
@@ -365,6 +376,11 @@ func DecodeChatStreamChunk(data []byte) (*IRStreamEvent, error) {
 
 // EncodeChatStreamChunk serializes an IR stream event into a Chat SSE chunk.
 func EncodeChatStreamChunk(ev *IRStreamEvent) ([]byte, error) {
+	return EncodeChatStreamChunkWithOptions(ev, "")
+}
+
+// EncodeChatStreamChunkWithOptions serializes an IR stream event with target reasoning_field hint.
+func EncodeChatStreamChunkWithOptions(ev *IRStreamEvent, reasoningField string) ([]byte, error) {
 	chunk := ChatStreamChunk{
 		ID:      "",
 		Object:  "chat.completion.chunk",
@@ -386,7 +402,7 @@ func EncodeChatStreamChunk(ev *IRStreamEvent) ([]byte, error) {
 	if ev.Choice != nil {
 		delta := ChatMessage{}
 		if ev.Choice.Delta != nil {
-			delta = irMsgToChatDelta(*ev.Choice.Delta)
+			delta = irMsgToChatDeltaWithOptions(*ev.Choice.Delta, reasoningField)
 		}
 		sc := ChatStreamChoice{Index: ev.Choice.Index, Delta: delta}
 		if ev.Choice.FinishReason != "" {
@@ -427,8 +443,13 @@ func StripToolChoiceForReasoning(body []byte, model string) ([]byte, bool) {
 
 func chatMsgToIR(m ChatMessage) IRMessage {
 	ir := IRMessage{Role: m.Role, Name: m.Name, ToolCallID: m.ToolCallID}
-	if m.ReasoningContent != nil {
+	switch {
+	case m.ReasoningContent != nil:
 		ir.Content = appendThinkingContentBlock(ir.Content, *m.ReasoningContent)
+	case m.Reasoning != nil:
+		ir.Content = appendThinkingContentBlock(ir.Content, *m.Reasoning)
+	case m.ReasoningText != nil:
+		ir.Content = appendThinkingContentBlock(ir.Content, *m.ReasoningText)
 	}
 	switch v := m.Content.(type) {
 	case string:
@@ -467,15 +488,19 @@ func chatMsgToIR(m ChatMessage) IRMessage {
 }
 
 func irMsgToChat(m IRMessage) ChatMessage {
-	return irMsgToChatWithReasoning(m, false)
+	return irMsgToChatWithOptions(m, false, "")
 }
 
 func irMsgToChatWithReasoning(m IRMessage, includeEmptyReasoning bool) ChatMessage {
+	return irMsgToChatWithOptions(m, includeEmptyReasoning, "")
+}
+
+func irMsgToChatWithOptions(m IRMessage, includeEmptyReasoning bool, reasoningField string) ChatMessage {
 	cm := ChatMessage{Role: normalizeChatRole(m.Role), Name: m.Name, ToolCallID: m.ToolCallID}
 	if text, ok := thinkingTextAndPresence(m); ok {
-		cm.ReasoningContent = stringPtr(text)
+		setChatReasoningField(&cm, stringPtr(text), reasoningField)
 	} else if includeEmptyReasoning && cm.Role == "assistant" {
-		cm.ReasoningContent = stringPtr("")
+		setChatReasoningField(&cm, stringPtr(""), reasoningField)
 	}
 	if m.Text != "" && len(m.Content) == 0 {
 		cm.Content = m.Text
@@ -519,20 +544,23 @@ func irMsgToChatWithReasoning(m IRMessage, includeEmptyReasoning bool) ChatMessa
 	return cm
 }
 
-// irMsgToChatDelta converts an IRMessage streaming delta to a ChatMessage for
-// SSE emission. Unlike irMsgToChat (which is used for full, finalized
-// messages), it preserves ALL tool calls — including those with an empty
-// Name — so that partial argument-only deltas are not stripped. It also uses
-// each tool call's own Index field (not a sequential loop index) so that
-// interleaved tool-call deltas route to the correct upstream tool index.
-//
-// Rationale: cleanIRToolCalls filters tool calls with invalid/empty names,
-// which is desirable for finalized messages but destructive for streaming
-// deltas where a chunk may carry only {Index, Arguments} (the Name was sent
-// in an earlier start chunk). Without this, tool-call argument deltas are
-// silently dropped from the chat output.
+func setChatReasoningField(cm *ChatMessage, val *string, field string) {
+	switch strings.TrimSpace(field) {
+	case "reasoning":
+		cm.Reasoning = val
+	case "reasoning_text":
+		cm.ReasoningText = val
+	default:
+		cm.ReasoningContent = val
+	}
+}
+
 func irMsgToChatDelta(m IRMessage) ChatMessage {
-	cm := irMsgToChatWithReasoning(m, false)
+	return irMsgToChatDeltaWithOptions(m, "")
+}
+
+func irMsgToChatDeltaWithOptions(m IRMessage, reasoningField string) ChatMessage {
+	cm := irMsgToChatWithOptions(m, false, reasoningField)
 	cm.ToolCalls = nil
 	for _, tc := range m.ToolCalls {
 		cm.ToolCalls = append(cm.ToolCalls, ChatToolCall{

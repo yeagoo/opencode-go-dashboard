@@ -11,10 +11,11 @@ const { ref, reactive, computed } = Vue;
 
 const UPSTREAM_OPTIONS = [
   { id: "go", label: "OpenCode Go" },
+  { id: "zen", label: "OpenCode Zen" },
   { id: "ollama", label: "Ollama Cloud" },
 ];
 
-const PROTOCOLS = ["chat", "messages", "responses"];
+const PROTOCOLS = ["chat", "messages", "responses", "embeddings", "systemone", "generate-content"];
 
 function defaultTarget(upstream) {
   return {
@@ -225,6 +226,7 @@ export function useModels(api, showToast, t, showConfirm) {
     newModel.upstreams = ["go"];
     newModel.targets = {
       go: defaultTarget("go"),
+      zen: defaultTarget("zen"),
       ollama: defaultTarget("ollama"),
     };
     newModel.context_len = 0;
@@ -283,6 +285,7 @@ export function useModels(api, showToast, t, showConfirm) {
       newModel.upstreams = upstreams;
       newModel.targets = {
         go: targetForModel(model, "go"),
+        zen: targetForModel(model, "zen"),
         ollama: targetForModel(model, "ollama"),
       };
       newModel.context_len = model.context_len || model.context_length || 0;

@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -9,37 +8,225 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/xb0or/opencode-GO/config"
-	streampkg "github.com/xb0or/opencode-GO/internal/stream"
-	"github.com/xb0or/opencode-GO/pool"
-	"github.com/xb0or/opencode-GO/protocol"
-	"github.com/xb0or/opencode-GO/store"
-	"gorm.io/gorm"
+	"github.com/yeagoo/opencode-go-dashboard/config"
+	streampkg "github.com/yeagoo/opencode-go-dashboard/internal/stream"
+	"github.com/yeagoo/opencode-go-dashboard/pool"
+	"github.com/yeagoo/opencode-go-dashboard/protocol"
+	"github.com/yeagoo/opencode-go-dashboard/store"
 )
 
-// markAndLog writes a usage log row. It never blocks the response path on DB errors.
-func markAndLog(c *gin.Context, p *pool.Picker, key *store.Key, route config.ModelRoute,
-	proto config.Protocol, status int, start time.Time, stream bool, usage *usageAccounting, errMsg string, firstResponseMs ...int64) {
-	var tokenID uint
-	var tokenName string
+type requestExecutionTracker struct {
+	c                   *gin.Context
+	requestID           string
+	tok                 *store.Token
+	route               config.ModelRoute
+	inbound             config.Protocol
+	upstreamProto       config.Protocol
+	upstreamModel       string
+	sessionIDHash       string
+	costMeta            costRequestMeta
+	start               time.Time
+	attemptStart        time.Time
+	stream              bool
+	attempts            []store.RequestAttempt
+	finalKey            *store.Key
+	finalStatus         int
+	finalOutcome        string
+	finalErrorType      string
+	finalErrorDetail    string
+	finalUsage          *usageAccounting
+	finalFirstResponseMs int64
+	finalTTFTMs         int64
+	flushed             bool
+}
+
+func extractCostRequestMeta(rawBody []byte) costRequestMeta {
+	if len(rawBody) == 0 {
+		return costRequestMeta{}
+	}
+	var probe struct {
+		ServiceTier string `json:"service_tier"`
+		Batch       bool   `json:"batch"`
+	}
+	_ = json.Unmarshal(rawBody, &probe)
+	return costRequestMeta{
+		ServiceTier: strings.TrimSpace(probe.ServiceTier),
+		Batch:       probe.Batch,
+	}
+}
+
+func beginRequestTracking(c *gin.Context, route config.ModelRoute, inbound config.Protocol, start time.Time, stream bool) *requestExecutionTracker {
+	var tok *store.Token
 	if tokAny, exists := c.Get("token"); exists {
-		if tok, ok := tokAny.(*store.Token); ok {
-			tokenID = tok.ID
-			tokenName = tok.Name
+		tok, _ = tokAny.(*store.Token)
+	}
+	t := &requestExecutionTracker{
+		c:             c,
+		requestID:     usageRequestID(c, nil, start),
+		tok:           tok,
+		route:         route,
+		inbound:       inbound,
+		upstreamProto: route.Protocol,
+		upstreamModel: route.RealModel,
+		start:         start,
+		attemptStart:  start,
+		stream:        stream,
+	}
+	c.Set(ctxAttemptTrackerKey, t)
+	return t
+}
+
+func getAttemptTracker(c *gin.Context) *requestExecutionTracker {
+	if c == nil {
+		return nil
+	}
+	if v, ok := c.Get(ctxAttemptTrackerKey); ok {
+		t, _ := v.(*requestExecutionTracker)
+		return t
+	}
+	return nil
+}
+
+func (t *requestExecutionTracker) beginAttempt(uProto config.Protocol, uModel string) {
+	if t == nil {
+		return
+	}
+	t.attemptStart = time.Now()
+	if uProto != "" {
+		t.upstreamProto = uProto
+	}
+	if uModel != "" {
+		t.upstreamModel = uModel
+	}
+}
+
+func (t *requestExecutionTracker) recordFailureIfUnset(status int, errType, errDetail string) {
+	if t == nil {
+		return
+	}
+	if len(t.attempts) > 0 || t.finalStatus != 0 {
+		return
+	}
+	t.finalStatus = status
+	t.finalOutcome = store.OutcomeError
+	t.finalErrorType = errType
+	t.finalErrorDetail = errDetail
+}
+
+func (t *requestExecutionTracker) recordAttempt(key *store.Key, route config.ModelRoute, status int, outcome, errType, errDetail string, usage *usageAccounting, firstResponseMs ...int64) {
+	now := time.Now()
+	attStart := t.attemptStart
+	if attStart.IsZero() {
+		attStart = t.start
+	}
+	var keyID uint
+	channel := route.Group
+	if key != nil {
+		keyID = key.ID
+		if key.Channel != "" {
+			channel = key.Channel
 		}
 	}
-	if usage == nil {
-		usage = &usageAccounting{}
+	t.attempts = append(t.attempts, store.RequestAttempt{
+		RequestID:        t.requestID,
+		AttemptNo:        len(t.attempts) + 1,
+		Channel:          channel,
+		KeyID:            keyID,
+		UpstreamProtocol: string(t.upstreamProto),
+		StatusCode:       status,
+		OutcomeStatus:    outcome,
+		DurationMs:       now.Sub(attStart).Milliseconds(),
+		ErrorType:        errType,
+		ErrorDetail:      errDetail,
+		CreatedAt:        now.UTC(),
+	})
+
+	t.route = route
+	t.finalKey = key
+	t.finalStatus = status
+	t.finalOutcome = outcome
+	t.finalErrorType = errType
+	t.finalErrorDetail = errDetail
+	t.finalUsage = usage
+	if len(firstResponseMs) > 0 && firstResponseMs[0] > 0 {
+		t.finalFirstResponseMs = firstResponseMs[0]
 	}
-	baseCost := estimateUsageCost(route, usage)
-	groupMultiplier := config.GroupMultiplier(route.Group)
-	finalCost := baseCost * groupMultiplier
-	if groupMultiplier <= 0 || math.IsNaN(finalCost) || math.IsInf(finalCost, 0) {
-		groupMultiplier = 1
-		finalCost = baseCost
+	if len(firstResponseMs) > 1 && firstResponseMs[1] > 0 {
+		t.finalTTFTMs = firstResponseMs[1]
+	}
+}
+
+func (t *requestExecutionTracker) flush() {
+	if t == nil || t.flushed {
+		return
+	}
+	t.flushed = true
+	if len(t.attempts) == 0 && t.finalStatus < 400 {
+		return
+	}
+	persistConsolidatedUsage(
+		t.c,
+		t.requestID,
+		t.tok,
+		t.finalKey,
+		t.route,
+		t.inbound,
+		t.upstreamProto,
+		t.upstreamModel,
+		t.sessionIDHash,
+		t.costMeta,
+		t.finalStatus,
+		t.finalOutcome,
+		t.finalErrorType,
+		t.finalErrorDetail,
+		t.start,
+		t.stream,
+		t.finalUsage,
+		len(t.attempts),
+		t.attempts,
+		t.finalFirstResponseMs,
+		t.finalTTFTMs,
+	)
+}
+
+// markAndLog records an upstream attempt (into the active requestExecutionTracker
+// when present) or falls back to writing a single usage row asynchronously.
+func markAndLog(c *gin.Context, p *pool.Picker, key *store.Key, route config.ModelRoute,
+	proto config.Protocol, status int, start time.Time, stream bool, usage *usageAccounting, errMsg string, firstResponseMs ...int64) {
+
+	outcome := store.OutcomeSuccess
+	if status >= 400 {
+		outcome = store.OutcomeError
+	} else if status == 0 {
+		outcome = store.OutcomeUnknown
+	}
+	markAndLogWithOutcome(c, p, key, route, proto, status, outcome, "", start, stream, usage, errMsg, firstResponseMs...)
+}
+
+func markAndLogWithOutcome(c *gin.Context, _ *pool.Picker, key *store.Key, route config.ModelRoute,
+	proto config.Protocol, status int, outcome string, errType string, start time.Time, stream bool, usage *usageAccounting, errMsg string, firstResponseMs ...int64) {
+
+	if outcome == "" {
+		if status == 0 {
+			outcome = store.OutcomeUnknown
+		} else if status >= 400 {
+			outcome = store.OutcomeError
+		} else {
+			outcome = store.OutcomeSuccess
+		}
+	}
+	if t := getAttemptTracker(c); t != nil {
+		t.recordAttempt(key, route, status, outcome, errType, errMsg, usage, firstResponseMs...)
+		return
+	}
+
+	var tok *store.Token
+	if tokAny, exists := c.Get("token"); exists {
+		tok, _ = tokAny.(*store.Token)
 	}
 	frt := int64(0)
 	ttft := int64(0)
@@ -49,41 +236,113 @@ func markAndLog(c *gin.Context, p *pool.Picker, key *store.Key, route config.Mod
 	if len(firstResponseMs) > 1 && firstResponseMs[1] > 0 {
 		ttft = firstResponseMs[1]
 	}
-	timing := finalizeResponseTiming(responseTiming{FirstResponseMs: frt, TTFTMs: ttft}, stream, status, time.Since(start))
-	pricing := usagePricing(route)
-	entry := store.UsageLog{
-		RequestID:           usageRequestID(c, key, start),
-		TokenID:             tokenID,
-		TokenName:           tokenName,
-		KeyID:               key.ID,
-		Model:               route.ID,
-		Group:               route.Group,
-		Protocol:            string(proto),
-		IPAddress:           c.ClientIP(),
-		StatusCode:          status,
-		DurationMs:          time.Since(start).Milliseconds(),
-		FirstResponseMs:     timing.FirstResponseMs,
-		TTFTMs:              timing.TTFTMs,
-		Stream:              stream,
-		InputTokens:         usage.InputTokens,
-		OutputTokens:        usage.OutputTokens,
-		ReasoningTokens:     usage.ReasoningTokens,
-		CacheTokens:         usage.CacheTokens,
-		CacheReadTokens:     usage.CacheReadTokens,
-		CacheCreationTokens: usage.CacheCreationTokens,
-		TotalTokens:         usage.TotalTokens,
-		TotalCost:           baseCost,
-		ActualCost:          finalCost,
-		AccountCost:         finalCost,
-		InputUnitPrice:      pricing.Prompt,
-		OutputUnitPrice:     pricing.Completion,
-		CacheReadUnitPrice:  pricing.CacheRead,
-		CacheWriteUnitPrice: pricing.CacheCreation,
-		GroupMultiplier:     groupMultiplier,
-		BillingMode:         "token",
-		Error:               errMsg,
+	reqID := usageRequestID(c, key, start)
+	persistConsolidatedUsage(
+		c, reqID, tok, key, route, proto, route.Protocol, route.RealModel, "", costRequestMeta{},
+		status, outcome, errType, errMsg, start, stream, usage, 1, nil, frt, ttft,
+	)
+}
+
+func persistConsolidatedUsage(
+	c *gin.Context,
+	reqID string,
+	tok *store.Token,
+	key *store.Key,
+	route config.ModelRoute,
+	inbound config.Protocol,
+	upstreamProto config.Protocol,
+	upstreamModel string,
+	sessionIDHash string,
+	costMeta costRequestMeta,
+	status int,
+	outcome string,
+	errType string,
+	errMsg string,
+	start time.Time,
+	stream bool,
+	usage *usageAccounting,
+	attemptCount int,
+	attempts []store.RequestAttempt,
+	frt int64,
+	ttft int64,
+) {
+	var tokenID uint
+	var tokenName string
+	if tok != nil {
+		tokenID = tok.ID
+		tokenName = tok.Name
 	}
-	_ = store.DB().Create(&entry).Error
+	if usage == nil {
+		usage = &usageAccounting{}
+	}
+	now := time.Now().UTC()
+	groupMultiplier := config.GroupMultiplier(route.Group)
+	bill := computeBilling(route, usage, costMeta, groupMultiplier, now)
+	timing := finalizeResponseTiming(responseTiming{FirstResponseMs: frt, TTFTMs: ttft}, stream, status, time.Since(start))
+
+	var keyID uint
+	channel := route.Group
+	if key != nil {
+		keyID = key.ID
+		if key.Channel != "" {
+			channel = key.Channel
+		}
+	}
+	if upstreamProto == "" {
+		upstreamProto = route.Protocol
+	}
+	if upstreamModel == "" {
+		upstreamModel = route.RealModel
+	}
+	write5m := usage.CacheWrite5mTokens
+	if write5m == 0 && usage.CacheWrite1hTokens == 0 {
+		write5m = usage.CacheCreationTokens
+	}
+	listNano := bill.ListCostNano
+	actualNano := bill.ActualCostNano
+	allowNano := bill.AllowanceCostNano
+	entry := store.UsageLog{
+		RequestID:          reqID,
+		TokenID:            tokenID,
+		TokenName:          tokenName,
+		FinalChannel:       channel,
+		KeyGroup:           route.Group,
+		FinalKeyID:         keyID,
+		SessionIDHash:      sessionIDHash,
+		Model:              route.ID,
+		UpstreamModel:      upstreamModel,
+		InboundProtocol:    string(inbound),
+		UpstreamProtocol:   string(upstreamProto),
+		IPAddress:          c.ClientIP(),
+		StatusCode:         status,
+		OutcomeStatus:      outcome,
+		AttemptCount:       attemptCount,
+		DurationMs:         time.Since(start).Milliseconds(),
+		FirstResponseMs:    timing.FirstResponseMs,
+		TTFTMs:             timing.TTFTMs,
+		Stream:             stream,
+		InputTokens:        usage.InputTokens,
+		OutputTokens:       usage.OutputTokens,
+		ReasoningTokens:    usage.ReasoningTokens,
+		CacheReadTokens:    usage.CacheReadTokens,
+		CacheWrite5mTokens: write5m,
+		CacheWrite1hTokens: usage.CacheWrite1hTokens,
+		TotalTokens:        usage.TotalTokens,
+		BillingMode:        bill.BillingMode,
+		BillingSource:      bill.BillingSource,
+		ListCostNano:       &listNano,
+		ActualCostNano:     &actualNano,
+		AllowanceCostNano:  &allowNano,
+		GroupMultiplierBP:  bill.GroupMultiplierBP,
+		PriceSnapshotJSON:  bill.PriceSnapshotJSON,
+		ErrorType:          errType,
+		ErrorDetail:        errMsg,
+		CreatedAt:          now,
+	}
+	store.RecordUsageAsync(entry, attempts)
+	if tokenID > 0 && channel == string(config.UpstreamZen) && status < 400 && actualNano > 0 {
+		store.AddTokenDailySpendNano(tokenID, now, actualNano)
+	}
 }
 
 // finalizeResponseTiming keeps successful streamed rows useful when an
@@ -273,42 +532,37 @@ func sseLineHasGeneratedToken(proto config.Protocol, payload []byte) bool {
 	return false
 }
 
-// incrementRequestsUsed increments the request counter for the token
-// associated with this request. It should only be called once per client
-// request, on the final successful upstream attempt — not on intermediate
-// key-level or upstream-level retries.
-//
-// Semantics: This is called when result.Handled is true, which means the
-// response was committed to the client (ResponseStarted == true). Due to the
-// response handlers' early-return on resp.StatusCode >= 400, ResponseStarted
-// is only set for 2xx/3xx responses. Therefore, incrementRequestsUsed is only
-// called for successful responses — failed upstreams that trigger failover
-// do not consume a request count.
-func incrementRequestsUsed(c *gin.Context) {
+// incrementRequestsUsed is kept as a lifecycle hook point.
+// Capped tokens (MaxRequests > 0) already atomically reserved 1 slot inside
+// RequestLimitMiddleware at entry; unlimited tokens (MaxRequests <= 0)
+// intentionally skip DB counter writes to avoid write contention.
+func incrementRequestsUsed(c *gin.Context) {}
+
+func releaseReservedRequest(c *gin.Context) {
 	if tokAny, exists := c.Get("token"); exists {
-		if tok, ok := tokAny.(*store.Token); ok {
-			if tok.MaxRequests > 0 {
-				store.DB().Model(&store.Token{}).Where("id = ?", tok.ID).
-					UpdateColumn("requests_used", gorm.Expr("requests_used + 1"))
-			}
+		if tok, ok := tokAny.(*store.Token); ok && tok.MaxRequests > 0 {
+			store.ReleaseRequest(tok.ID)
 		}
 	}
 }
 
+var usageRequestSeq atomic.Uint64
+
 func usageRequestID(c *gin.Context, key *store.Key, start time.Time) string {
+	seq := usageRequestSeq.Add(1)
 	for _, header := range []string{"X-Request-Id", "X-Request-ID", "Request-Id", "Request-ID"} {
 		if v := strings.TrimSpace(c.Writer.Header().Get(header)); v != "" {
-			return v
+			return fmt.Sprintf("%s#%d", v, seq)
 		}
 		if v := strings.TrimSpace(c.GetHeader(header)); v != "" {
-			return v
+			return fmt.Sprintf("%s#%d", v, seq)
 		}
 	}
 	keyID := uint(0)
 	if key != nil {
 		keyID = key.ID
 	}
-	return fmt.Sprintf("req_%d_%d", start.UnixNano(), keyID)
+	return fmt.Sprintf("req_%d_%d_%d", start.UnixNano(), keyID, seq)
 }
 
 type usageAccounting struct {
@@ -318,9 +572,14 @@ type usageAccounting struct {
 	CacheTokens          int
 	CacheReadTokens      int
 	CacheCreationTokens  int
+	CacheWrite5mTokens   int
+	CacheWrite1hTokens   int
 	TotalTokens          int
 	CacheIncludedInInput bool
+	CacheCreationInInput bool
 	TotalExplicit        bool
+	UpstreamCostUSD      *float64
+	UpstreamCostSource   string
 }
 
 func usageFromResponse(proto config.Protocol, body []byte) *usageAccounting {
@@ -402,7 +661,18 @@ func mergeUsageAccounting(base, next *usageAccounting) *usageAccounting {
 	if next.CacheCreationTokens > 0 {
 		base.CacheCreationTokens = next.CacheCreationTokens
 	}
+	if next.CacheWrite5mTokens > 0 {
+		base.CacheWrite5mTokens = next.CacheWrite5mTokens
+	}
+	if next.CacheWrite1hTokens > 0 {
+		base.CacheWrite1hTokens = next.CacheWrite1hTokens
+	}
 	base.CacheIncludedInInput = base.CacheIncludedInInput || next.CacheIncludedInInput
+	base.CacheCreationInInput = base.CacheCreationInInput || next.CacheCreationInInput
+	if next.UpstreamCostUSD != nil {
+		base.UpstreamCostUSD = next.UpstreamCostUSD
+		base.UpstreamCostSource = next.UpstreamCostSource
+	}
 	if next.TotalExplicit {
 		base.TotalTokens = next.TotalTokens
 		base.TotalExplicit = true
@@ -420,11 +690,18 @@ func (u *usageAccounting) recomputeTotalIfNeeded() {
 }
 
 func usageFromSSEBuffer(proto config.Protocol, body []byte) *usageAccounting {
-	scanner := bufio.NewScanner(bytes.NewReader(body))
-	scanner.Buffer(make([]byte, 256*1024), 4*1024*1024)
+	reader := streampkg.NewSSEReader(bytes.NewReader(body), 0)
 	var usage *usageAccounting
-	for scanner.Scan() {
-		if next := usageFromSSELine(proto, scanner.Bytes()); next != nil {
+	for {
+		ev, err := reader.Next()
+		if err != nil {
+			break
+		}
+		if ev.IsComment || len(ev.Data) == 0 {
+			continue
+		}
+		line := append([]byte("data: "), ev.Data...)
+		if next := usageFromSSELine(proto, line); next != nil {
 			usage = mergeUsageAccounting(usage, next)
 		}
 	}
@@ -474,17 +751,22 @@ func usageFromRawMap(u map[string]any, _ config.Protocol) *usageAccounting {
 	acct.ReasoningTokens = reasoningTokens(u)
 	acct.CacheReadTokens, acct.CacheIncludedInInput = cacheReadTokens(u)
 	var cacheCreationIncluded bool
-	acct.CacheCreationTokens, cacheCreationIncluded = cacheCreationTokens(u)
+	acct.CacheCreationTokens, acct.CacheWrite5mTokens, acct.CacheWrite1hTokens, cacheCreationIncluded = cacheCreationBreakdown(u)
 	acct.InputTokens = rawInputTokens
 	if acct.CacheIncludedInInput && acct.CacheReadTokens > 0 {
 		acct.InputTokens = maxInt(0, acct.InputTokens-acct.CacheReadTokens)
 	}
 	if !cacheCreationIncluded && acct.CacheCreationTokens > 0 {
 		acct.InputTokens += acct.CacheCreationTokens
+		acct.CacheCreationInInput = true
+	} else if cacheCreationIncluded && acct.CacheCreationTokens > 0 {
+		acct.CacheCreationInInput = true
 	}
-	// CacheTokens is intentionally the cache-read/hit amount only. Cache
-	// creation/write tokens are tracked separately but billed as regular input,
-	// so they must not be mixed into cache-hit counters.
+	if usd, src, ok := extractUpstreamCostUSD(u, nil); ok {
+		acct.UpstreamCostUSD = &usd
+		acct.UpstreamCostSource = src
+	}
+	// CacheTokens is intentionally the cache-read/hit amount only.
 	acct.CacheTokens = acct.CacheReadTokens
 	acct.TotalTokens = numberField(u, "total_tokens")
 	acct.TotalExplicit = acct.TotalTokens > 0
@@ -523,7 +805,13 @@ func cacheReadTokens(u map[string]any) (int, bool) {
 }
 
 func cacheCreationTokens(u map[string]any) (int, bool) {
-	total, directKey := firstNumberFieldWithKey(u,
+	total, _, _, included := cacheCreationBreakdown(u)
+	return total, included
+}
+
+func cacheCreationBreakdown(u map[string]any) (total int, w5m int, w1h int, included bool) {
+	var directKey string
+	total, directKey = firstNumberFieldWithKey(u,
 		"cache_creation_input_tokens",
 		"cache_write_input_tokens",
 		"input_cache_write_tokens",
@@ -534,17 +822,28 @@ func cacheCreationTokens(u map[string]any) (int, bool) {
 	directIncluded := directKey == "prompt_cache_miss_tokens" ||
 		directKey == "prompt_cache_write_tokens"
 	detailTotal := 0
-	if details := objectField(u, "cache_creation"); details != nil {
-		for _, v := range details {
-			detailTotal += numberValue(v)
+	readBreakdown := func(details map[string]any) {
+		for k, v := range details {
+			n := numberValue(v)
+			detailTotal += n
+			lk := strings.ToLower(k)
+			if strings.Contains(lk, "1h") || strings.Contains(lk, "12h") || strings.Contains(lk, "long") {
+				w1h += n
+			} else if strings.Contains(lk, "5m") || strings.Contains(lk, "30m") || strings.Contains(lk, "short") {
+				w5m += n
+			}
 		}
+	}
+	if details := objectField(u, "cache_creation"); details != nil {
+		readBreakdown(details)
 	}
 	if details := objectField(u, "cache_creation_input_tokens_details"); details != nil {
-		for _, v := range details {
-			detailTotal += numberValue(v)
-		}
+		readBreakdown(details)
 	}
 	total = maxInt(total, detailTotal)
+	if w5m == 0 && w1h == 0 && total > 0 {
+		w5m = total
+	}
 	nested := 0
 	for _, key := range []string{"prompt_tokens_details", "input_tokens_details"} {
 		if details := objectField(u, key); details != nil {
@@ -559,9 +858,13 @@ func cacheCreationTokens(u map[string]any) (int, bool) {
 		}
 	}
 	if nested > 0 {
-		return maxInt(total, nested), true
+		total = maxInt(total, nested)
+		if w5m == 0 && w1h == 0 {
+			w5m = total
+		}
+		return total, w5m, w1h, true
 	}
-	return total, directIncluded
+	return total, w5m, w1h, directIncluded
 }
 
 // reasoningTokens extracts the reasoning/thinking token count reported by

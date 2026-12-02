@@ -5,673 +5,56 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/xb0or/opencode-GO/config"
-	"github.com/xb0or/opencode-GO/store"
+	"github.com/yeagoo/opencode-go-dashboard/config"
+	"github.com/yeagoo/opencode-go-dashboard/store"
+	"github.com/yeagoo/opencode-go-dashboard/upstream"
 )
 
-const (
-	defaultOpenCodeModelsURL   = "https://opencode.ai/zen/go/v1/models"
-	defaultOpenRouterModelsURL = "https://openrouter.ai/api/v1/models"
-	defaultOllamaModelsURL     = "https://ollama.com/api/tags"
+const maxCatalogResponseBytes = 16 << 20 // 16 MiB
+
+var (
+	ErrSyncInProgress = errors.New("model catalog sync already in progress")
+	syncMu            sync.Mutex
 )
 
-// Options configures a model catalog synchronization run.
+// Options overrides upstream endpoints for tests or manual triggers.
 type Options struct {
-	OpenCodeModelsURL   string
-	OpenRouterModelsURL string
-	OllamaModelsURL     string
-	Client              *http.Client
-	Now                 func() time.Time
+	GoModelsURL       string
+	ZenModelsURL      string
+	OllamaModelsURL   string
+	OpenCodeModelsURL string // legacy test alias -> GoModelsURL
+	OpenRouterModelsURL string // legacy unused option retained for signature compat
+	Now               func() time.Time
 }
 
-// Result summarizes a synchronization run.
+// Result summarizes one catalog sync or rebuild run.
 type Result struct {
 	OpenCodeCount   int      `json:"opencode_count"`
+	GoCount         int      `json:"go_count"`
+	ZenCount        int      `json:"zen_count"`
 	OllamaCount     int      `json:"ollama_count"`
-	OpenRouterCount int      `json:"openrouter_count"`
 	MatchedCount    int      `json:"matched_count"`
 	CreatedCount    int      `json:"created_count"`
 	UpdatedCount    int      `json:"updated_count"`
 	UnchangedCount  int      `json:"unchanged_count"`
-	DeletedCount    int      `json:"deleted_count,omitempty"`
+	DeletedCount    int      `json:"deleted_count"`
 	DisabledCount   int      `json:"disabled_count"`
+	SkippedCount    int      `json:"skipped_count"`
 	TotalCount      int      `json:"total_count"`
 	Warnings        []string `json:"warnings,omitempty"`
 }
 
-// ErrSyncInProgress is returned instead of running two catalog mutations at
-// once (for example, a background sync racing an admin rebuild).
-var ErrSyncInProgress = errors.New("model catalog sync already in progress")
-
-var catalogSyncMu sync.Mutex
-
-type openCodePayload struct {
-	Data []openCodeModel `json:"data"`
-}
-
-type openCodeModel struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Object  string `json:"object"`
-	OwnedBy string `json:"owned_by"`
-}
-
-type ollamaTagsPayload struct {
-	Models []ollamaModel `json:"models"`
-}
-
-type ollamaModel struct {
-	Name string `json:"name"`
-}
-
-type openRouterPayload struct {
-	Data []config.OpenRouterModel `json:"data"`
-}
-
-// sourceModel is a unified representation of a model from any upstream source.
-type sourceModel struct {
-	ID        string
-	Name      string
-	Upstream  config.Upstream
-	Upstreams []config.Upstream
-	// perUpstreamTargets records the per-upstream target (real_model +
-	// protocol + group) for each upstream that serves this model. This
-	// allows buildMergedRoute to populate the Targets map so that Go and
-	// Ollama can use different real_model IDs and protocols.
-	perUpstreamTargets map[config.Upstream]config.UpstreamTarget
-}
-
-// Sync fetches models from both the OpenCode Go and Ollama Cloud APIs, merges
-// them by ID (overlapping models get both upstreams), enriches with OpenRouter
-// metadata, persists the merged catalog, and refreshes the runtime route table.
-// Admin customized fields are preserved according to each row's customized_fields set.
-func Sync(ctx context.Context, opts Options) (Result, error) {
-	return syncCatalog(ctx, opts, false)
-}
-
-// Rebuild fetches and validates a fresh catalog before atomically replacing
-// every persisted model route. Both routable sources must be available;
-// OpenRouter remains optional because it only enriches metadata.
-func Rebuild(ctx context.Context, opts Options) (Result, error) {
-	return syncCatalog(ctx, opts, true)
-}
-
-func syncCatalog(ctx context.Context, opts Options, rebuild bool) (Result, error) {
-	if !catalogSyncMu.TryLock() {
-		return Result{}, ErrSyncInProgress
-	}
-	defer catalogSyncMu.Unlock()
-
-	opts = withDefaults(opts)
-	client := opts.Client
-
-	// --- Fetch all upstream sources concurrently ---
-	type fetchResult struct {
-		source           string
-		models           []sourceModel
-		openRouterModels []config.OpenRouterModel
-		success          bool
-		warning          string
-	}
-
-	results := make(chan fetchResult, 3)
-	// Go upstream
-	go func() {
-		models, err := fetchOpenCodeModels(ctx, client, opts.OpenCodeModelsURL)
-		if err != nil {
-			results <- fetchResult{source: "go", success: false, warning: "opencode: " + err.Error()}
-			return
-		}
-		out := make([]sourceModel, 0, len(models))
-		for _, m := range models {
-			out = append(out, sourceModel{
-				ID:       m.ID,
-				Name:     m.Name,
-				Upstream: config.UpstreamGo,
-				perUpstreamTargets: map[config.Upstream]config.UpstreamTarget{
-					config.UpstreamGo: {
-						RealModel: m.ID,
-						Protocol:  inferProtocol(m.ID, nil),
-						Group:     string(config.UpstreamGo),
-					},
-				},
-			})
-		}
-		results <- fetchResult{source: "go", success: true, models: out}
-	}()
-
-	// Ollama upstream
-	go func() {
-		models, err := fetchOllamaModels(ctx, client, opts.OllamaModelsURL)
-		if err != nil {
-			results <- fetchResult{source: "ollama", success: false, warning: "ollama: " + err.Error()}
-			return
-		}
-		out := make([]sourceModel, 0, len(models))
-		for _, m := range models {
-			out = append(out, sourceModel{
-				ID:       m.Name,
-				Name:     m.Name,
-				Upstream: config.UpstreamOllama,
-				perUpstreamTargets: map[config.Upstream]config.UpstreamTarget{
-					config.UpstreamOllama: {
-						RealModel: m.Name,
-						Protocol:  config.ProtocolChat,
-						Group:     string(config.UpstreamOllama),
-					},
-				},
-			})
-		}
-		results <- fetchResult{source: "ollama", success: true, models: out}
-	}()
-
-	// OpenRouter (for metadata enrichment, non-blocking)
-	go func() {
-		orm, err := fetchOpenRouterModels(ctx, client, opts.OpenRouterModelsURL)
-		if err != nil {
-			results <- fetchResult{source: "openrouter", success: false, warning: "openrouter: " + err.Error()}
-			return
-		}
-		results <- fetchResult{source: "openrouter", success: true, openRouterModels: orm}
-	}()
-
-	// Collect results
-	var goModels, ollamaModels []sourceModel
-	var openrouterModels []config.OpenRouterModel
-	var goFetched, ollamaFetched bool
-	result := Result{}
-	for i := 0; i < 3; i++ {
-		r := <-results
-		switch r.source {
-		case "go":
-			if !r.success {
-				result.Warnings = append(result.Warnings, r.warning)
-			} else {
-				goModels = r.models
-				result.OpenCodeCount = len(goModels)
-			}
-			goFetched = r.success
-		case "ollama":
-			if !r.success {
-				result.Warnings = append(result.Warnings, r.warning)
-			} else {
-				ollamaModels = r.models
-				result.OllamaCount = len(ollamaModels)
-			}
-			ollamaFetched = r.success
-		case "openrouter":
-			if !r.success {
-				result.Warnings = append(result.Warnings, r.warning)
-			} else {
-				openrouterModels = r.openRouterModels
-				result.OpenRouterCount = len(openrouterModels)
-			}
-		}
-	}
-
-	// --- Merge by model ID ---
-	merged := mergeModels(goModels, ollamaModels)
-	if rebuild {
-		if !goFetched || !ollamaFetched {
-			return result, fmt.Errorf("safe rebuild requires successful OpenCode Go and Ollama catalog fetches")
-		}
-		if len(merged) == 0 {
-			return result, fmt.Errorf("safe rebuild refused an empty routable model catalog")
-		}
-	}
-
-	// Build catalog ID sets for authoritative reconciliation (G2).
-	// These sets let us determine, for models that exist in DB but are NOT
-	// in the merged catalog this run, whether each provider still serves them.
-	goCatalogIDs := make(map[string]bool)
-	for _, m := range goModels {
-		goCatalogIDs[strings.TrimSpace(m.ID)] = true
-	}
-	ollamaCatalogIDs := make(map[string]bool)
-	for _, m := range ollamaModels {
-		ollamaCatalogIDs[strings.TrimSpace(m.ID)] = true
-	}
-
-	// --- Load existing DB rows ---
-	existingRows, err := store.LoadModelRoutes()
-	if err != nil {
-		return result, fmt.Errorf("load model routes: %w", err)
-	}
-	existingByID := make(map[string]store.ModelRouteRow, len(existingRows))
-	for _, row := range existingRows {
-		existingByID[row.ID] = row
-	}
-
-	now := opts.Now()
-	if rebuild {
-		rows := make([]store.ModelRouteRow, 0, len(merged))
-		routes := make([]config.ModelRoute, 0, len(merged))
-		seen := make(map[string]bool, len(merged))
-		for _, sm := range merged {
-			id := strings.TrimSpace(sm.ID)
-			if id == "" || seen[id] {
-				continue
-			}
-			seen[id] = true
-			route := buildMergedRoute(sm, store.ModelRouteRow{}, false, true, true)
-			if matched, matchedBy, ok := config.MatchOpenRouterModel(route, openrouterModels); ok {
-				config.ApplyOpenRouterMetadata(&route, matched, matchedBy)
-				result.MatchedCount++
-			} else if len(route.Tags) == 0 {
-				route.Tags = fallbackTags(route)
-			}
-			if err := config.ValidateModelRoute(route); err != nil {
-				return result, fmt.Errorf("validate rebuilt model route %s: %w", id, err)
-			}
-			row := store.NewModelRouteRow(route)
-			row.LastSyncedAt = &now
-			rows = append(rows, row)
-			routes = append(routes, route)
-			result.CreatedCount++
-		}
-		if len(rows) == 0 {
-			return result, fmt.Errorf("safe rebuild produced no valid model routes")
-		}
-		result.DeletedCount = len(existingRows)
-		if err := store.ReplaceModelRoutes(rows); err != nil {
-			return result, fmt.Errorf("atomically replace model routes: %w", err)
-		}
-		config.ReplaceModels(routes)
-		result.TotalCount = len(routes)
-		return result, nil
-	}
-
-	seen := map[string]bool{}
-	for _, sm := range merged {
-		id := strings.TrimSpace(sm.ID)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-
-		row, existed := existingByID[id]
-		route := buildMergedRoute(sm, row, existed, goFetched, ollamaFetched)
-
-		if matched, matchedBy, ok := config.MatchOpenRouterModel(route, openrouterModels); ok {
-			config.ApplyOpenRouterMetadata(&route, matched, matchedBy)
-			result.MatchedCount++
-		} else if len(route.Tags) == 0 && !config.IsModelFieldCustomized(route, "tags") {
-			route.Tags = fallbackTags(route)
-		}
-
-		nextRow := store.NewModelRouteRow(route)
-		nextRow.LastSyncedAt = &now
-		if existed {
-			nextRow.CreatedAt = row.CreatedAt
-			if modelRouteContentChanged(row, nextRow) {
-				result.UpdatedCount++
-			} else {
-				result.UnchangedCount++
-			}
-		} else {
-			result.CreatedCount++
-		}
-		if err := store.SaveModelRoute(&nextRow); err != nil {
-			return result, fmt.Errorf("save model route %s: %w", id, err)
-		}
-	}
-
-	// G2: Reconcile models that exist in DB but are NOT in the merged catalog.
-	// These are models that may have been decommissioned from all providers.
-	// Per-provider: if the provider's fetch succeeded and the model is not in
-	// its catalog, remove that provider. If all providers are removed, disable
-	// the route. Admin-customized upstreams/status are preserved.
-	for id, row := range existingByID {
-		if seen[id] {
-			continue // still in catalog, already handled above
-		}
-		route := store.ModelRouteFromRow(row)
-		upstreamsCustomized := config.IsModelFieldCustomized(route, "upstreams")
-		statusCustomized := config.IsModelFieldCustomized(route, "status")
-		// Skip entirely if admin customized both fields.
-		if upstreamsCustomized && statusCustomized {
-			result.UnchangedCount++
-			continue
-		}
-		if !upstreamsCustomized {
-			var finalUpstreams []config.Upstream
-			for _, u := range route.Upstreams {
-				switch u {
-				case config.UpstreamGo:
-					// Keep Go unless its fetch succeeded and the model is
-					// absent from the Go catalog (authoritative removal).
-					if !goFetched || goCatalogIDs[id] {
-						finalUpstreams = append(finalUpstreams, u)
-					}
-				case config.UpstreamOllama:
-					if !ollamaFetched || ollamaCatalogIDs[id] {
-						finalUpstreams = append(finalUpstreams, u)
-					}
-				default:
-					// Unknown upstreams are preserved as-is.
-					finalUpstreams = append(finalUpstreams, u)
-				}
-			}
-			route.Upstreams = finalUpstreams
-		}
-		// Disable if no upstreams remain and status is not admin-customized.
-		if !statusCustomized && len(route.Upstreams) == 0 {
-			route.Status = config.ModelStatusPtr(config.ModelStatusDisabled)
-		}
-		nextRow := store.NewModelRouteRow(route)
-		nextRow.LastSyncedAt = &now
-		nextRow.CreatedAt = row.CreatedAt
-		if rowChanged(row, nextRow) {
-			if err := store.SaveModelRoute(&nextRow); err != nil {
-				return result, fmt.Errorf("save model route %s: %w", id, err)
-			}
-			result.UpdatedCount++
-			if route.Status != nil && *route.Status == config.ModelStatusDisabled &&
-				!(row.Status == config.ModelStatusDisabled) {
-				result.DisabledCount++
-			}
-		} else {
-			result.UnchangedCount++
-		}
-	}
-
-	if err := ReloadRuntimeFromStore(); err != nil {
-		return result, err
-	}
-	result.TotalCount = len(config.AllModels())
-	return result, nil
-}
-
-// mergeModels combines Go and Ollama model lists by ID, producing a single
-// deduplicated list where overlapping models carry both upstreams and a
-// per-upstream protocol map.
-func mergeModels(goModels, ollamaModels []sourceModel) []sourceModel {
-	byID := make(map[string]sourceModel)
-	order := []string{}
-
-	addUpstream := func(sm sourceModel) {
-		existing, ok := byID[sm.ID]
-		if !ok {
-			byID[sm.ID] = sm
-			order = append(order, sm.ID)
-			return
-		}
-		// Merge: add this upstream to the existing entry
-		existing.Upstreams = appendUniqueUpstream(existing.Upstreams, sm.Upstream)
-		// Merge per-upstream targets (real_model + protocol + group)
-		if existing.perUpstreamTargets == nil {
-			existing.perUpstreamTargets = make(map[config.Upstream]config.UpstreamTarget)
-		}
-		for u, t := range sm.perUpstreamTargets {
-			existing.perUpstreamTargets[u] = t
-		}
-		byID[sm.ID] = existing
-	}
-
-	for _, m := range goModels {
-		m.Upstreams = []config.Upstream{config.UpstreamGo}
-		addUpstream(m)
-	}
-	for _, m := range ollamaModels {
-		existing, ok := byID[m.ID]
-		if ok {
-			// Overlap: merge upstreams and targets
-			existing.Upstreams = appendUniqueUpstream(existing.Upstreams, config.UpstreamOllama)
-			if existing.perUpstreamTargets == nil {
-				existing.perUpstreamTargets = make(map[config.Upstream]config.UpstreamTarget)
-			}
-			for u, t := range m.perUpstreamTargets {
-				existing.perUpstreamTargets[u] = t
-			}
-			byID[m.ID] = existing
-		} else {
-			m.Upstreams = []config.Upstream{config.UpstreamOllama}
-			byID[m.ID] = m
-			order = append(order, m.ID)
-		}
-	}
-
-	out := make([]sourceModel, 0, len(order))
-	for _, id := range order {
-		out = append(out, byID[id])
-	}
-	return out
-}
-
-// appendUniqueUpstream adds an upstream to the slice if not already present.
-func appendUniqueUpstream(slice []config.Upstream, u config.Upstream) []config.Upstream {
-	for _, existing := range slice {
-		if existing == u {
-			return slice
-		}
-	}
-	return append(slice, u)
-}
-
-// buildMergedRoute constructs a ModelRoute from a merged sourceModel entry,
-// preserving admin-customized fields from the existing DB row.
-// When a provider's catalog fetch failed (goFetched/ollamaFetched false),
-// the existing upstream membership for that provider is preserved to
-// prevent temporary fetch failures from deleting providers.
-func buildMergedRoute(sm sourceModel, existingRow store.ModelRouteRow, existed bool, goFetched, ollamaFetched bool) config.ModelRoute {
-	// Determine primary upstream and group from the merged source.
-	primaryUpstream := config.UpstreamGo
-	group := "go"
-	if len(sm.Upstreams) > 0 {
-		primaryUpstream = sm.Upstreams[0]
-	}
-	if primaryUpstream == config.UpstreamOllama {
-		group = "ollama"
-	}
-	// If Go is in the list, group should be "go" (it has keys)
-	for _, u := range sm.Upstreams {
-		if u == config.UpstreamGo {
-			group = "go"
-			break
-		}
-	}
-
-	fallback := config.ModelRoute{
-		ID:        sm.ID,
-		Name:      sm.Name,
-		Upstream:  primaryUpstream,
-		Upstreams: sm.Upstreams,
-		Protocol:  inferProtocol(sm.ID, nil),
-		RealModel: sm.ID,
-		Group:     group,
-		Status:    config.ModelStatusPtr(config.ModelStatusEnabled),
-		Tags:      fallbackTags(config.ModelRoute{ID: sm.ID, Name: sm.Name, RealModel: sm.ID}),
-	}
-	if fallback.Name == "" {
-		fallback.Name = sm.ID
-	}
-
-	// Build per-upstream Targets from the source model's perUpstreamTargets.
-	// This allows Go and Ollama to use different real_model IDs, protocols,
-	// and key-pool groups for the same gateway model ID. Multi-upstream routes
-	// need Targets when any of those values differs from the primary defaults.
-	if len(sm.Upstreams) > 1 && sm.perUpstreamTargets != nil {
-		targets := make(map[config.Upstream]config.UpstreamTarget)
-		defaultProto := fallback.Protocol
-		defaultRealModel := fallback.RealModel
-		defaultGroup := fallback.Group
-		needTargets := false
-		for _, u := range sm.Upstreams {
-			t, ok := sm.perUpstreamTargets[u]
-			if !ok {
-				t = config.UpstreamTarget{
-					RealModel: defaultRealModel,
-					Protocol:  defaultProto,
-					Group:     string(u),
-				}
-			}
-			// Ensure Group is always set (fallback to the upstream name).
-			if t.Group == "" {
-				t.Group = string(u)
-			}
-			targets[u] = t
-			// Need Targets if any upstream's real_model or protocol
-			// differs from the route-level default.
-			if t.RealModel != defaultRealModel || t.Protocol != defaultProto || t.Group != defaultGroup {
-				needTargets = true
-			}
-		}
-		if needTargets {
-			fallback.Targets = targets
-		}
-	}
-
-	if !existed {
-		return fallback
-	}
-
-	route := store.ModelRouteFromRow(existingRow)
-	route.ID = sm.ID
-	// Update Upstream/Upstreams from the merged source unless the admin
-	// explicitly customized them. This allows automatic discovery of new
-	// providers (e.g. a model that was Go-only is now also on Ollama) and
-	// removal of providers that no longer serve the model.
-	// When a provider's catalog fetch failed, preserve the existing
-	// membership for that provider — a temporary fetch failure should
-	// not be treated as authoritative model removal.
-	if !config.IsModelFieldCustomized(route, "upstream") {
-		if !upstreamFetchFailed(primaryUpstream, goFetched, ollamaFetched) {
-			route.Upstream = primaryUpstream
-		}
-		// When the primary provider's fetch failed, keep existing upstream.
-	}
-	// When the primary upstream changed and Group is not admin-customized,
-	// update Group to match the new upstream's default group. This prevents
-	// stale Group values (e.g. "go") from persisting after the upstream
-	// switched to "ollama".
-	if !config.IsModelFieldCustomized(route, "group") {
-		if !upstreamFetchFailed(primaryUpstream, goFetched, ollamaFetched) {
-			route.Group = group
-		}
-	}
-	if !config.IsModelFieldCustomized(route, "upstreams") {
-		// Per-provider membership: each provider's presence in the merged
-		// result is authoritative only when its catalog fetch succeeded.
-		// When a fetch failed, preserve the existing membership for that
-		// provider — a temporary fetch failure should not be treated as
-		// authoritative model removal.
-		mergedHasGo := false
-		mergedHasOllama := false
-		for _, u := range sm.Upstreams {
-			if u == config.UpstreamGo {
-				mergedHasGo = true
-			}
-			if u == config.UpstreamOllama {
-				mergedHasOllama = true
-			}
-		}
-		existingHasGo := false
-		existingHasOllama := false
-		for _, u := range route.Upstreams {
-			if u == config.UpstreamGo {
-				existingHasGo = true
-			}
-			if u == config.UpstreamOllama {
-				existingHasOllama = true
-			}
-		}
-
-		// Build the final upstreams list: for each provider, use the merged
-		// result if its fetch succeeded, otherwise preserve the existing state.
-		var finalUpstreams []config.Upstream
-		for _, candidate := range []config.Upstream{config.UpstreamGo, config.UpstreamOllama} {
-			mergedHas := false
-			existingHas := false
-			fetchSucceeded := false
-			switch candidate {
-			case config.UpstreamGo:
-				mergedHas = mergedHasGo
-				existingHas = existingHasGo
-				fetchSucceeded = goFetched
-			case config.UpstreamOllama:
-				mergedHas = mergedHasOllama
-				existingHas = existingHasOllama
-				fetchSucceeded = ollamaFetched
-			}
-			if fetchSucceeded {
-				// Authoritative: include if merged result says so.
-				if mergedHas {
-					finalUpstreams = append(finalUpstreams, candidate)
-				}
-			} else {
-				// Fetch failed: preserve existing membership.
-				if existingHas {
-					finalUpstreams = append(finalUpstreams, candidate)
-				}
-			}
-		}
-		route.Upstreams = finalUpstreams
-	}
-	if !config.IsModelFieldCustomized(route, "upstream_groups") {
-		route.UpstreamGroups = nil
-	}
-	// Sync Targets from the source model's perUpstreamProto, unless the
-	// admin has customized the targets field. This enables automatic
-	// discovery of per-upstream protocol differences (e.g. Go uses Messages
-	// while Ollama uses Chat for the same model ID).
-	if !config.IsModelFieldCustomized(route, "targets") {
-		if fallback.Targets != nil {
-			route.Targets = fallback.Targets
-		} else {
-			route.Targets = nil
-		}
-	}
-	if route.Status == nil {
-		route.Status = config.ModelStatusPtr(config.ModelStatusEnabled)
-	}
-	if !config.IsModelFieldCustomized(route, "name") {
-		route.Name = fallback.Name
-	}
-	if !config.IsModelFieldCustomized(route, "protocol") {
-		route.Protocol = fallback.Protocol
-	}
-	if !config.IsModelFieldCustomized(route, "real_model") {
-		route.RealModel = fallback.RealModel
-	}
-	if !config.IsModelFieldCustomized(route, "tags") && len(route.Tags) == 0 {
-		route.Tags = fallback.Tags
-	}
-	if route.Name == "" {
-		route.Name = fallback.Name
-	}
-	if route.Protocol == "" {
-		route.Protocol = fallback.Protocol
-	}
-	if route.RealModel == "" {
-		route.RealModel = fallback.RealModel
-	}
-	return route
-}
-
-// ReloadRuntimeFromStore replaces the in-memory model route table from SQLite.
-func ReloadRuntimeFromStore() error {
-	rows, err := store.LoadModelRoutes()
-	if err != nil {
-		return fmt.Errorf("load model routes: %w", err)
-	}
-	routes := make([]config.ModelRoute, 0, len(rows))
-	for _, row := range rows {
-		routes = append(routes, store.ModelRouteFromRow(row))
-	}
-	config.ReplaceModels(routes)
-	return nil
-}
-
-// StartBackground periodically syncs the model catalog until ctx is cancelled.
-func StartBackground(ctx context.Context, interval time.Duration, opts Options, onResult func(Result, error)) {
+// StartBackground launches periodic model synchronization until ctx is canceled.
+func StartBackground(ctx context.Context, interval time.Duration, opts Options, onDone func(Result, error)) {
 	if interval <= 0 {
-		return
+		interval = 6 * time.Hour
 	}
 	go func() {
 		ticker := time.NewTicker(interval)
@@ -681,163 +64,821 @@ func StartBackground(ctx context.Context, interval time.Duration, opts Options, 
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				result, err := Sync(ctx, opts)
-				if onResult != nil {
-					onResult(result, err)
+				syncCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+				res, err := Sync(syncCtx, opts)
+				cancel()
+				if onDone != nil {
+					onDone(res, err)
 				}
 			}
 		}
 	}()
 }
 
-func withDefaults(opts Options) Options {
-	if strings.TrimSpace(opts.OpenCodeModelsURL) == "" {
-		opts.OpenCodeModelsURL = defaultOpenCodeModelsURL
-	}
-	if strings.TrimSpace(opts.OpenRouterModelsURL) == "" {
-		opts.OpenRouterModelsURL = defaultOpenRouterModelsURL
-	}
-	if strings.TrimSpace(opts.OllamaModelsURL) == "" {
-		opts.OllamaModelsURL = defaultOllamaModelsURL
-	}
-	if opts.Client == nil {
-		opts.Client = &http.Client{Timeout: 15 * time.Second}
-	}
-	if opts.Now == nil {
-		opts.Now = time.Now
-	}
-	return opts
+// Sync incrementally synchronizes OpenCode Go, OpenCode Zen, and Ollama catalogs
+// while preserving admin customizations and surviving partial source failures.
+func Sync(ctx context.Context, opts Options) (Result, error) {
+	return runSync(ctx, opts, false)
 }
 
-func fetchOpenCodeModels(ctx context.Context, client *http.Client, url string) ([]openCodeModel, error) {
-	var payload openCodePayload
-	if err := fetchJSON(ctx, client, url, &payload); err != nil {
-		return nil, fmt.Errorf("fetch opencode models: %w", err)
-	}
-	models := payload.Data
-	sort.SliceStable(models, func(i, j int) bool { return models[i].ID < models[j].ID })
-	return models, nil
+// Rebuild fetches fresh catalogs and replaces non-customized routes cleanly.
+func Rebuild(ctx context.Context, opts Options) (Result, error) {
+	return runSync(ctx, opts, true)
 }
 
-func fetchOllamaModels(ctx context.Context, client *http.Client, url string) ([]ollamaModel, error) {
-	var payload ollamaTagsPayload
-	if err := fetchJSON(ctx, client, url, &payload); err != nil {
-		return nil, fmt.Errorf("fetch ollama models: %w", err)
+func runSync(ctx context.Context, opts Options, replaceAll bool) (Result, error) {
+	if !syncMu.TryLock() {
+		return Result{}, ErrSyncInProgress
 	}
-	models := payload.Models
-	sort.SliceStable(models, func(i, j int) bool { return models[i].Name < models[j].Name })
-	return models, nil
+	defer syncMu.Unlock()
+
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	now := nowFn().UTC()
+
+	goURL, zenURL, ollamaURL := resolveCatalogURLs(opts)
+
+	var (
+		goModels     []openCodeCatalogModel
+		zenModels    []openCodeCatalogModel
+		ollamaModels []ollamaTagModel
+		goOK         bool
+		zenOK        bool
+		ollamaOK     bool
+		res          Result
+	)
+
+	if goURL != "" {
+		var err error
+		goModels, err = fetchOpenCodeCatalog(ctx, goURL)
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("opencode go sync failed: %v", err))
+			_ = store.SaveSyncState(store.SyncStateRow{Source: "opencode_go", LastSyncAt: &now, LastStatus: "error", LastError: err.Error()})
+		} else {
+			goOK = true
+			res.GoCount = len(goModels)
+			_ = store.SaveSyncState(store.SyncStateRow{Source: "opencode_go", LastSyncAt: &now, LastStatus: "ok", ModelCount: len(goModels)})
+		}
+	}
+
+	if zenURL != "" {
+		var err error
+		zenModels, err = fetchOpenCodeCatalog(ctx, zenURL)
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("opencode zen sync failed: %v", err))
+			_ = store.SaveSyncState(store.SyncStateRow{Source: "opencode_zen", LastSyncAt: &now, LastStatus: "error", LastError: err.Error()})
+		} else {
+			zenOK = true
+			res.ZenCount = len(zenModels)
+			_ = store.SaveSyncState(store.SyncStateRow{Source: "opencode_zen", LastSyncAt: &now, LastStatus: "ok", ModelCount: len(zenModels)})
+		}
+	}
+
+	if ollamaURL != "" {
+		var err error
+		ollamaModels, err = fetchOllamaCatalog(ctx, ollamaURL)
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("ollama sync failed: %v", err))
+			_ = store.SaveSyncState(store.SyncStateRow{Source: "ollama", LastSyncAt: &now, LastStatus: "error", LastError: err.Error()})
+		} else {
+			ollamaOK = true
+			res.OllamaCount = len(ollamaModels)
+			_ = store.SaveSyncState(store.SyncStateRow{Source: "ollama", LastSyncAt: &now, LastStatus: "ok", ModelCount: len(ollamaModels)})
+		}
+	}
+
+	if !goOK && !zenOK && !ollamaOK {
+		return res, fmt.Errorf("all configured model catalog sources failed: %s", strings.Join(res.Warnings, "; "))
+	}
+	res.OpenCodeCount = res.GoCount + res.ZenCount
+
+	mergedByID, skipped, mergeWarnings := mergeCatalogSources(goModels, zenModels, ollamaModels, &res)
+	res.SkippedCount = skipped
+	res.Warnings = append(res.Warnings, mergeWarnings...)
+
+	existingRows, err := store.LoadModelRoutes()
+	if err != nil {
+		return res, fmt.Errorf("load existing routes: %w", err)
+	}
+	existingByID := make(map[string]store.ModelRouteRow, len(existingRows))
+	for _, r := range existingRows {
+		existingByID[r.ID] = r
+	}
+
+	if replaceAll {
+		nextRows := make([]store.ModelRouteRow, 0, len(mergedByID))
+		for _, id := range sortedMapKeys(mergedByID) {
+			agg := mergedByID[id]
+			route := buildRouteFromAggregated(agg, existingByID[id], false, true, &now)
+			nextRows = append(nextRows, store.NewModelRouteRow(route))
+			res.CreatedCount++
+		}
+		if err := store.ReplaceModelRoutes(nextRows); err != nil {
+			return res, fmt.Errorf("replace model routes: %w", err)
+		}
+		res.DeletedCount = len(existingRows)
+		res.TotalCount = len(nextRows)
+		refreshRuntimeRoutes(nextRows)
+		return res, nil
+	}
+
+	// Incremental merge: preserve missing sources when a source failed, protect admin edits.
+	seenIDs := make(map[string]bool, len(mergedByID)+len(existingRows))
+	for _, id := range sortedMapKeys(mergedByID) {
+		seenIDs[id] = true
+		agg := mergedByID[id]
+		existingRow, existed := existingByID[id]
+
+		// If existing route had channels whose sync failed in this run, retain their targets/upstreams.
+		mergedAgg := retainFailedSourceChannels(agg, existingRow, existed, goOK, zenOK, ollamaOK)
+		route := buildRouteFromAggregated(mergedAgg, existingRow, existed, true, &now)
+		nextRow := store.NewModelRouteRow(route)
+		if existed {
+			nextRow.CreatedAt = existingRow.CreatedAt
+			if !modelRouteContentChanged(existingRow, nextRow) {
+				res.UnchangedCount++
+				continue
+			}
+			res.UpdatedCount++
+		} else {
+			res.CreatedCount++
+		}
+		if err := store.SaveModelRoute(&nextRow); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("save route %s: %v", id, err))
+			continue
+		}
+	}
+
+	// Reconcile routes present in DB that were not returned by successful upstream syncs.
+	for _, existingRow := range existingRows {
+		if seenIDs[existingRow.ID] {
+			continue
+		}
+		route := store.ModelRouteFromRow(existingRow)
+		surviving := make([]config.Upstream, 0, len(route.Upstreams))
+		for _, u := range route.Upstreams {
+			if upstreamFetchFailed(u, goOK, zenOK, ollamaOK) {
+				surviving = append(surviving, u)
+			}
+		}
+		if len(surviving) == 0 && len(route.Upstreams) > 0 && !config.IsModelFieldCustomized(route, "upstreams") {
+			// Every upstream that served this model succeeded and dropped it.
+			if !config.IsModelFieldCustomized(route, "status") && route.IsEnabled() {
+				route.Status = config.ModelStatusPtr(config.ModelStatusDisabled)
+				route.Upstreams = []config.Upstream{}
+				nextRow := store.NewModelRouteRow(route)
+				nextRow.CreatedAt = existingRow.CreatedAt
+				if err := store.SaveModelRoute(&nextRow); err == nil {
+					res.DisabledCount++
+				}
+			}
+			continue
+		}
+		if len(surviving) != len(route.Upstreams) && !config.IsModelFieldCustomized(route, "upstreams") && len(surviving) > 0 {
+			route.Upstreams = surviving
+			if !containsUpstream(surviving, route.Upstream) && !config.IsModelFieldCustomized(route, "upstream") {
+				route.Upstream = surviving[0]
+				route.Group = route.ResolveUpstreamGroup(route.Upstream)
+			}
+			nextRow := store.NewModelRouteRow(route)
+			nextRow.CreatedAt = existingRow.CreatedAt
+			_ = store.SaveModelRoute(&nextRow)
+			res.UpdatedCount++
+		}
+	}
+
+	finalRows, err := store.LoadModelRoutes()
+	if err != nil {
+		return res, err
+	}
+	res.TotalCount = len(finalRows)
+	refreshRuntimeRoutes(finalRows)
+	return res, nil
 }
 
-func fetchOpenRouterModels(ctx context.Context, client *http.Client, url string) ([]config.OpenRouterModel, error) {
-	var payload openRouterPayload
-	if err := fetchJSON(ctx, client, url, &payload); err != nil {
-		return nil, fmt.Errorf("fetch OpenRouter models: %w", err)
+func resolveCatalogURLs(opts Options) (goURL, zenURL, ollamaURL string) {
+	cfg := config.Get()
+	customSupplied := opts.GoModelsURL != "" || opts.OpenCodeModelsURL != "" || opts.ZenModelsURL != "" || opts.OllamaModelsURL != ""
+	if !customSupplied {
+		if cfg.GoBaseURL != "" {
+			goURL = strings.TrimRight(cfg.GoBaseURL, "/") + "/v1/models"
+		}
+		if cfg.ZenBaseURL != "" {
+			zenURL = strings.TrimRight(cfg.ZenBaseURL, "/") + "/v1/models"
+		}
+		if cfg.OllamaBaseURL != "" {
+			ollamaURL = strings.TrimRight(cfg.OllamaBaseURL, "/") + "/api/tags"
+		}
+		return goURL, zenURL, ollamaURL
+	}
+	goURL = strings.TrimSpace(opts.GoModelsURL)
+	if goURL == "" {
+		goURL = strings.TrimSpace(opts.OpenCodeModelsURL)
+	}
+	zenURL = strings.TrimSpace(opts.ZenModelsURL)
+	ollamaURL = strings.TrimSpace(opts.OllamaModelsURL)
+	return goURL, zenURL, ollamaURL
+}
+
+func refreshRuntimeRoutes(rows []store.ModelRouteRow) {
+	routes := make([]config.ModelRoute, 0, len(rows))
+	for _, r := range rows {
+		routes = append(routes, store.ModelRouteFromRow(r))
+	}
+	config.ReplaceModels(routes)
+}
+
+// --- OpenCode & Ollama DTOs and Fetchers ---
+
+type openCodeAPISpec struct {
+	BaseURL       string                      `json:"base_url"`
+	Compatibility *config.TargetCompatibility `json:"compatibility,omitempty"`
+	Capabilities  json.RawMessage             `json:"capabilities,omitempty"`
+}
+
+type openCodeLimit struct {
+	Context int `json:"context"`
+	Input   int `json:"input"`
+	Output  int `json:"output"`
+}
+
+type openCodeModalities struct {
+	Input  []string `json:"input"`
+	Output []string `json:"output"`
+}
+
+type openCodeCapabilities struct {
+	Tools struct {
+		Supported bool `json:"supported"`
+	} `json:"tools"`
+	Reasoning struct {
+		Supported bool `json:"supported"`
+	} `json:"reasoning"`
+	StructuredOutput bool `json:"structured_output"`
+}
+
+type openCodeCatalogModel struct {
+	ID             string                     `json:"id"`
+	Name           string                     `json:"name"`
+	CanonicalID    string                     `json:"canonical_id"`
+	Type           string                     `json:"type"`
+	Description    string                     `json:"description"`
+	Knowledge      string                     `json:"knowledge"`
+	Modalities     json.RawMessage            `json:"modalities"`
+	Capabilities   json.RawMessage            `json:"capabilities"`
+	Limit          openCodeLimit              `json:"limit"`
+	Cost           json.RawMessage            `json:"cost"`
+	Go             json.RawMessage            `json:"go"`
+	API            map[string]openCodeAPISpec `json:"api"`
+	RecommendedAPI string                     `json:"recommended_api"`
+}
+
+type ollamaTagModel struct {
+	Name string `json:"name"`
+}
+
+func fetchOpenCodeCatalog(ctx context.Context, rawURL string) ([]openCodeCatalogModel, error) {
+	body, err := fetchJSONWithGuard(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Data []openCodeCatalogModel `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode opencode catalog: %w", err)
 	}
 	return payload.Data, nil
 }
 
-func fetchJSON(ctx context.Context, client *http.Client, url string, dst any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func fetchOllamaCatalog(ctx context.Context, rawURL string) ([]ollamaTagModel, error) {
+	body, err := fetchJSONWithGuard(ctx, rawURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
+	var payload struct {
+		Models []ollamaTagModel `json:"models"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode ollama tags: %w", err)
+	}
+	return payload.Models, nil
+}
+
+func fetchJSONWithGuard(ctx context.Context, rawURL string) ([]byte, error) {
+	if _, err := upstream.ValidateUpstreamURL(rawURL); err != nil {
+		return nil, fmt.Errorf("url blocked by netguard: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	ua := strings.TrimSpace(config.Get().GatewayUA)
+	if ua == "" {
+		ua = "opencode-go-gateway/2.0"
+	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := upstream.NewClient().Do(req)
+	if err != nil {
+		return nil, err
 	}
 	defer resp.Body.Close()
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
-		return err
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogResponseBytes+1))
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if len(raw) > maxCatalogResponseBytes {
+		return nil, errors.New("model catalog exceeds 16 MiB size cap")
+	}
+	return raw, nil
 }
 
-// inferProtocol guesses the upstream protocol from the model id when no
-// DefaultModels seed is available. minimax-* and qwen* use Messages; all
-// others use Chat.
-func inferProtocol(id string, defaults map[string]config.ModelRoute) config.Protocol {
-	if def, ok := defaults[id]; ok && def.Protocol != "" {
-		return def.Protocol
-	}
-	lower := strings.ToLower(id)
-	if strings.HasPrefix(lower, "minimax-") || strings.HasPrefix(lower, "qwen") {
-		return config.ProtocolMessages
-	}
-	return config.ProtocolChat
+// --- Merging & Canonical Consistency ---
+
+type aggregatedModel struct {
+	ID              string
+	Name            string
+	CanonicalID     string
+	ModelType       string
+	Description     string
+	KnowledgeCutoff string
+	ContextLen      int
+	InputLimit      int
+	OutputLimit     int
+	CapabilitiesRaw string
+	CostRaw         string
+	ModalitiesRaw   string
+	GoLimitsRaw     string
+	RawMetadata     string
+	Tags            []string
+	Channels        []config.Upstream
+	Targets         map[config.Upstream]config.UpstreamTarget
 }
 
-func fallbackTags(route config.ModelRoute) []string {
-	tags := []string{"text"}
-	haystack := strings.ToLower(route.ID + " " + route.Name + " " + route.RealModel)
-	if strings.Contains(haystack, "code") || strings.Contains(haystack, "coder") || strings.Contains(haystack, "coding") {
-		tags = append(tags, "code")
+func mergeCatalogSources(goModels, zenModels []openCodeCatalogModel, ollamaModels []ollamaTagModel, res *Result) (map[string]*aggregatedModel, int, []string) {
+	out := make(map[string]*aggregatedModel)
+	var warnings []string
+	skipped := 0
+
+	addOpenCode := func(ch config.Upstream, list []openCodeCatalogModel) {
+		for _, m := range list {
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				continue
+			}
+			mType := normalizeModelType(m.Type)
+			if !isSupportedModelType(mType) {
+				skipped++
+				continue
+			}
+			tgt, ok := buildOpenCodeTarget(ch, m)
+			if !ok {
+				skipped++
+				continue
+			}
+			rawMeta, _ := json.Marshal(m)
+
+			agg, exists := out[id]
+			if !exists {
+				out[id] = &aggregatedModel{
+					ID:              id,
+					Name:            nonEmptyStr(strings.TrimSpace(m.Name), id),
+					CanonicalID:     strings.TrimSpace(m.CanonicalID),
+					ModelType:       mType,
+					Description:     strings.TrimSpace(m.Description),
+					KnowledgeCutoff: strings.TrimSpace(m.Knowledge),
+					ContextLen:      m.Limit.Context,
+					InputLimit:      m.Limit.Input,
+					OutputLimit:     m.Limit.Output,
+					CapabilitiesRaw: rawJSONString(m.Capabilities),
+					CostRaw:         rawJSONString(m.Cost),
+					ModalitiesRaw:   rawJSONString(m.Modalities),
+					GoLimitsRaw:     rawJSONString(m.Go),
+					RawMetadata:     string(rawMeta),
+					Tags:            deriveOpenCodeTags(mType, m),
+					Channels:        []config.Upstream{ch},
+					Targets:         map[config.Upstream]config.UpstreamTarget{ch: tgt},
+				}
+				continue
+			}
+
+			// Canonical / model_type conflict guard before multi-channel merge!
+			if agg.CanonicalID != "" && m.CanonicalID != "" && !strings.EqualFold(agg.CanonicalID, strings.TrimSpace(m.CanonicalID)) {
+				warnings = append(warnings, fmt.Sprintf("skipped merging %s channel into %q: canonical_id mismatch (%q vs %q)", ch, id, agg.CanonicalID, m.CanonicalID))
+				continue
+			}
+			if agg.ModelType != "" && mType != "" && agg.ModelType != mType {
+				warnings = append(warnings, fmt.Sprintf("skipped merging %s channel into %q: model_type mismatch (%q vs %q)", ch, id, agg.ModelType, mType))
+				continue
+			}
+
+			if !containsUpstream(agg.Channels, ch) {
+				agg.Channels = append(agg.Channels, ch)
+				res.MatchedCount++
+			}
+			agg.Targets[ch] = tgt
+			if agg.ContextLen == 0 {
+				agg.ContextLen = m.Limit.Context
+			}
+			if agg.InputLimit == 0 {
+				agg.InputLimit = m.Limit.Input
+			}
+			if agg.OutputLimit == 0 {
+				agg.OutputLimit = m.Limit.Output
+			}
+			if agg.GoLimitsRaw == "" {
+				agg.GoLimitsRaw = rawJSONString(m.Go)
+			}
+		}
 	}
-	if strings.Contains(haystack, "reason") || strings.Contains(haystack, "think") {
-		tags = append(tags, "reasoning")
+
+	// Canonical priority order: Go -> Zen -> Ollama.
+	addOpenCode(config.UpstreamGo, goModels)
+	addOpenCode(config.UpstreamZen, zenModels)
+
+	for _, om := range ollamaModels {
+		id := strings.TrimSpace(om.Name)
+		if id == "" {
+			continue
+		}
+		tgt := config.UpstreamTarget{
+			RealModel:      id,
+			Protocol:       config.ProtocolChat,
+			RecommendedAPI: "chat-completions",
+			Group:          "ollama",
+			BaseURL:        strings.TrimRight(config.BaseURLFor(config.UpstreamOllama), "/"),
+		}
+		agg, exists := out[id]
+		if !exists {
+			out[id] = &aggregatedModel{
+				ID:        id,
+				Name:      id,
+				ModelType: "chat",
+				Tags:      []string{"text"},
+				Channels:  []config.Upstream{config.UpstreamOllama},
+				Targets:   map[config.Upstream]config.UpstreamTarget{config.UpstreamOllama: tgt},
+			}
+			continue
+		}
+		if agg.ModelType != "" && agg.ModelType != "chat" {
+			warnings = append(warnings, fmt.Sprintf("skipped merging ollama into non-chat model %q (type=%s)", id, agg.ModelType))
+			continue
+		}
+		if !containsUpstream(agg.Channels, config.UpstreamOllama) {
+			agg.Channels = append(agg.Channels, config.UpstreamOllama)
+			res.MatchedCount++
+		}
+		agg.Targets[config.UpstreamOllama] = tgt
 	}
-	if strings.Contains(haystack, "omni") || strings.Contains(haystack, "vision") || strings.Contains(haystack, "vl") {
-		tags = append(tags, "vision")
+
+	return out, skipped, warnings
+}
+
+func buildOpenCodeTarget(ch config.Upstream, m openCodeCatalogModel) (config.UpstreamTarget, bool) {
+	endpoints := make(map[string]config.TargetEndpoint, len(m.API))
+	for apiKey, spec := range m.API {
+		proto, ok := config.ProtocolFromOpenCodeAPI(apiKey)
+		if !ok {
+			continue
+		}
+		endpoints[apiKey] = config.TargetEndpoint{
+			Protocol:      proto,
+			BaseURL:       strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/"),
+			Compatibility: spec.Compatibility,
+			Capabilities:  spec.Capabilities,
+		}
+	}
+
+	var primaryProto config.Protocol
+	var primaryBase string
+	var reasoningField string
+
+	if p, ok := config.ProtocolFromOpenCodeAPI(m.RecommendedAPI); ok {
+		primaryProto = p
+	}
+	if ep, ok := endpoints[m.RecommendedAPI]; ok {
+		primaryBase = ep.BaseURL
+		if ep.Compatibility != nil && ep.Compatibility.ReasoningField != "" {
+			reasoningField = ep.Compatibility.ReasoningField
+		}
+	}
+
+	// Fallback if catalog entry (e.g. minimal mock JSON in tests) omitted explicit api map.
+	if primaryProto == "" {
+		if len(endpoints) > 0 {
+			for _, candidate := range []string{"chat-completions", "messages", "responses", "embeddings", "systemone", "generate-content", "interactions"} {
+				if ep, ok := endpoints[candidate]; ok {
+					primaryProto = ep.Protocol
+					primaryBase = ep.BaseURL
+					break
+				}
+			}
+		}
+	}
+	if primaryProto == "" {
+		switch normalizeModelType(m.Type) {
+		case "embedding":
+			primaryProto = config.ProtocolEmbeddings
+		case "decision":
+			primaryProto = config.ProtocolSystemOne
+		default:
+			primaryProto = config.ProtocolChat
+		}
+	}
+	if reasoningField == "" {
+		for _, ep := range endpoints {
+			if ep.Compatibility != nil && ep.Compatibility.ReasoningField != "" {
+				reasoningField = ep.Compatibility.ReasoningField
+				break
+			}
+		}
+	}
+
+	return config.UpstreamTarget{
+		RealModel:      strings.TrimSpace(m.ID),
+		Protocol:       primaryProto,
+		RecommendedAPI: strings.TrimSpace(m.RecommendedAPI),
+		Group:          string(ch),
+		BaseURL:        primaryBase,
+		ReasoningField: reasoningField,
+		Endpoints:      endpoints,
+	}, true
+}
+
+func retainFailedSourceChannels(agg *aggregatedModel, existingRow store.ModelRouteRow, existed, goOK, zenOK, ollamaOK bool) *aggregatedModel {
+	if !existed {
+		return agg
+	}
+	existingRoute := store.ModelRouteFromRow(existingRow)
+	cp := *agg
+	cp.Channels = append([]config.Upstream(nil), agg.Channels...)
+	cp.Targets = make(map[config.Upstream]config.UpstreamTarget, len(agg.Targets))
+	for k, v := range agg.Targets {
+		cp.Targets[k] = v
+	}
+	for _, u := range existingRoute.Upstreams {
+		if containsUpstream(cp.Channels, u) {
+			continue
+		}
+		if upstreamFetchFailed(u, goOK, zenOK, ollamaOK) {
+			cp.Channels = append(cp.Channels, u)
+			if tgt, ok := existingRoute.Targets[u]; ok {
+				cp.Targets[u] = tgt
+			}
+		}
+	}
+	return &cp
+}
+
+func buildRouteFromAggregated(agg *aggregatedModel, existingRow store.ModelRouteRow, existed, syncMetadata bool, syncedAt *time.Time) config.ModelRoute {
+	var route config.ModelRoute
+	if existed {
+		route = store.ModelRouteFromRow(existingRow)
+	} else {
+		route = config.ModelRoute{
+			ID:     agg.ID,
+			Status: config.ModelStatusPtr(config.ModelStatusEnabled),
+		}
+	}
+
+	if !config.IsModelFieldCustomized(route, "name") {
+		route.Name = agg.Name
+	}
+	route.CanonicalID = agg.CanonicalID
+	route.ModelType = agg.ModelType
+	route.Description = agg.Description
+	route.KnowledgeCutoff = agg.KnowledgeCutoff
+	if !config.IsModelFieldCustomized(route, "context_len") {
+		route.ContextLen = agg.ContextLen
+	}
+	route.InputLimit = agg.InputLimit
+	route.OutputLimit = agg.OutputLimit
+	route.CapabilitiesJSON = agg.CapabilitiesRaw
+	route.CostJSON = agg.CostRaw
+	route.ModalitiesJSON = agg.ModalitiesRaw
+	route.GoLimitsJSON = agg.GoLimitsRaw
+	if agg.RawMetadata != "" {
+		route.RawMetadataJSON = agg.RawMetadata
+	}
+	if !config.IsModelFieldCustomized(route, "tags") {
+		route.Tags = config.NormalizeModelTags(agg.Tags)
+	}
+
+	// Merge targets while respecting admin overrides on specific channel target fields.
+	mergedTargets := make(map[config.Upstream]config.UpstreamTarget, len(agg.Targets))
+	for ch, tgt := range agg.Targets {
+		if existed && route.Targets != nil {
+			if prev, ok := route.Targets[ch]; ok {
+				if config.IsModelFieldCustomized(route, "targets") {
+					if prev.RealModel != "" {
+						tgt.RealModel = prev.RealModel
+					}
+					if prev.Protocol != "" {
+						tgt.Protocol = prev.Protocol
+					}
+					if prev.Group != "" {
+						tgt.Group = prev.Group
+					}
+				}
+			}
+		}
+		if g, ok := route.UpstreamGroups[ch]; ok && g != "" && config.IsModelFieldCustomized(route, "upstream_groups") {
+			tgt.Group = g
+		}
+		mergedTargets[ch] = tgt
+	}
+	if existed && config.IsModelFieldCustomized(route, "targets") {
+		for ch, prev := range route.Targets {
+			if _, ok := mergedTargets[ch]; !ok {
+				mergedTargets[ch] = prev
+			}
+		}
+	}
+	route.Targets = mergedTargets
+
+	if !existed || !config.IsModelFieldCustomized(route, "upstreams") {
+		route.Upstreams = orderChannelsByPriority(agg.Channels)
+	}
+	if !existed || !config.IsModelFieldCustomized(route, "upstream") {
+		if len(route.Upstreams) > 0 {
+			route.Upstream = route.Upstreams[0]
+		}
+	}
+	if primaryTgt, ok := route.Targets[route.Upstream]; ok {
+		if !existed || !config.IsModelFieldCustomized(route, "protocol") {
+			route.Protocol = primaryTgt.Protocol
+		}
+		if !existed || !config.IsModelFieldCustomized(route, "real_model") {
+			route.RealModel = primaryTgt.RealModel
+		}
+		if !existed || !config.IsModelFieldCustomized(route, "group") {
+			route.Group = route.ResolveUpstreamGroup(route.Upstream)
+		}
+	}
+	return route
+}
+
+func orderChannelsByPriority(in []config.Upstream) []config.Upstream {
+	order := map[config.Upstream]int{
+		config.UpstreamGo:     0,
+		config.UpstreamZen:    1,
+		config.UpstreamOllama: 2,
+	}
+	seen := map[config.Upstream]bool{}
+	var out []config.Upstream
+	for _, ch := range in {
+		if !seen[ch] {
+			seen[ch] = true
+			out = append(out, ch)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		oi, okI := order[out[i]]
+		oj, okJ := order[out[j]]
+		if !okI {
+			oi = 99
+		}
+		if !okJ {
+			oj = 99
+		}
+		return oi < oj
+	})
+	return out
+}
+
+func normalizeModelType(t string) string {
+	t = strings.ToLower(strings.TrimSpace(t))
+	if t == "" {
+		return "chat"
+	}
+	return t
+}
+
+func isSupportedModelType(mType string) bool {
+	return mType == "chat" || mType == "embedding" || mType == "decision"
+}
+
+func deriveOpenCodeTags(mType string, m openCodeCatalogModel) []string {
+	var tags []string
+	if mType == "embedding" {
+		tags = append(tags, "embedding")
+	} else if mType == "decision" {
+		tags = append(tags, "decision")
+	}
+
+	var mod openCodeModalities
+	if len(m.Modalities) > 0 {
+		_ = json.Unmarshal(m.Modalities, &mod)
+	}
+	for _, inMod := range mod.Input {
+		l := strings.ToLower(inMod)
+		switch {
+		case l == "text":
+			tags = append(tags, "text")
+		case strings.HasPrefix(l, "image/"), l == "image":
+			tags = append(tags, "vision")
+		case strings.HasPrefix(l, "audio/"), l == "audio":
+			tags = append(tags, "audio")
+		case strings.HasPrefix(l, "video/"), l == "video":
+			tags = append(tags, "video")
+		case l == "application/pdf":
+			tags = append(tags, "pdf")
+		}
+	}
+	if len(tags) == 0 {
+		tags = append(tags, "text")
+	}
+
+	var caps openCodeCapabilities
+	if len(m.Capabilities) > 0 {
+		_ = json.Unmarshal(m.Capabilities, &caps)
+		if caps.Tools.Supported {
+			tags = append(tags, "tools")
+		}
+		if caps.Reasoning.Supported {
+			tags = append(tags, "reasoning")
+		}
+		if caps.StructuredOutput {
+			tags = append(tags, "structured")
+		}
 	}
 	return config.NormalizeModelTags(tags)
 }
 
-// rowChanged reports whether the reconciled row differs from the existing row
-// in a way that requires a DB write. Only Status and UpstreamsJSON are compared
-// because the G2 reconciliation loop only modifies those fields.
-func rowChanged(old, new store.ModelRouteRow) bool {
-	if old.Status != new.Status {
-		return true
-	}
-	if old.UpstreamsJSON != new.UpstreamsJSON {
-		return true
-	}
-	return false
-}
-
-// modelRouteContentChanged compares catalog content while deliberately
-// ignoring timestamps. LastSyncedAt can advance without reporting a model as
-// changed to the admin UI.
 func modelRouteContentChanged(old, new store.ModelRouteRow) bool {
 	return old.ID != new.ID ||
 		old.Name != new.Name ||
-		old.Upstream != new.Upstream ||
-		old.UpstreamsJSON != new.UpstreamsJSON ||
-		old.UpstreamGroupsJSON != new.UpstreamGroupsJSON ||
-		old.Protocol != new.Protocol ||
-		old.RealModel != new.RealModel ||
-		old.Group != new.Group ||
+		old.CanonicalID != new.CanonicalID ||
+		old.ModelType != new.ModelType ||
+		old.PrimaryChannel != new.PrimaryChannel ||
+		old.ChannelsJSON != new.ChannelsJSON ||
+		old.TargetsJSON != new.TargetsJSON ||
+		old.CapabilitiesJSON != new.CapabilitiesJSON ||
+		old.CostJSON != new.CostJSON ||
+		old.ModalitiesJSON != new.ModalitiesJSON ||
+		old.GoLimitsJSON != new.GoLimitsJSON ||
 		old.ContextLen != new.ContextLen ||
-		old.Capabilities != new.Capabilities ||
+		old.InputLimit != new.InputLimit ||
+		old.OutputLimit != new.OutputLimit ||
 		old.Status != new.Status ||
 		old.Priority != new.Priority ||
 		old.TagsJSON != new.TagsJSON ||
-		old.PricingJSON != new.PricingJSON ||
-		old.ArchitectureJSON != new.ArchitectureJSON ||
-		old.SupportedParametersJSON != new.SupportedParametersJSON ||
-		old.TargetsJSON != new.TargetsJSON ||
-		old.OpenRouterID != new.OpenRouterID ||
-		old.OpenRouterName != new.OpenRouterName ||
-		old.OpenRouterMatchedBy != new.OpenRouterMatchedBy ||
 		old.Description != new.Description ||
 		old.KnowledgeCutoff != new.KnowledgeCutoff ||
 		old.IsCustomized != new.IsCustomized ||
 		old.CustomizedFieldsJSON != new.CustomizedFieldsJSON
 }
 
-// upstreamFetchFailed returns true when the given upstream's catalog fetch
-// did not succeed, meaning the merged result is incomplete for that provider.
-func upstreamFetchFailed(upstream config.Upstream, goFetched, ollamaFetched bool) bool {
-	switch upstream {
+func upstreamFetchFailed(u config.Upstream, goOK, zenOK, ollamaOK bool) bool {
+	switch u {
 	case config.UpstreamGo:
-		return !goFetched
+		return !goOK
+	case config.UpstreamZen:
+		return !zenOK
 	case config.UpstreamOllama:
-		return !ollamaFetched
+		return !ollamaOK
 	default:
 		return true
 	}
+}
+
+func containsUpstream(slice []config.Upstream, target config.Upstream) bool {
+	for _, u := range slice {
+		if u == target {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedMapKeys(m map[string]*aggregatedModel) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func rawJSONString(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return ""
+	}
+	return s
+}
+
+func nonEmptyStr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

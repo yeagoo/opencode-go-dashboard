@@ -21,18 +21,31 @@ const (
 // Every incoming protocol decodes into this; every outgoing protocol encodes
 // from this.
 type IRRequest struct {
-	Model       string          `json:"model"`
-	System      string          `json:"system,omitempty"` // single system prompt (Anthropic)
-	Messages    []IRMessage     `json:"messages"`
-	Temperature *float64        `json:"temperature,omitempty"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Stream      bool            `json:"stream"`
-	Tools       []IRTool        `json:"tools,omitempty"`
-	ToolChoice  json.RawMessage `json:"tool_choice,omitempty"` // pass-through
-	TopP        *float64        `json:"top_p,omitempty"`
-	Stop        []string        `json:"stop,omitempty"`
+	Model              string          `json:"model"`
+	System             string          `json:"system,omitempty"` // single system prompt (Anthropic)
+	SystemBlocks       []IRSystemBlock `json:"system_blocks,omitempty"`
+	Messages           []IRMessage     `json:"messages"`
+	Temperature        *float64        `json:"temperature,omitempty"`
+	MaxTokens          int             `json:"max_tokens,omitempty"`
+	Stream             bool            `json:"stream"`
+	Tools              []IRTool        `json:"tools,omitempty"`
+	ToolChoice         json.RawMessage `json:"tool_choice,omitempty"` // pass-through
+	TopP               *float64        `json:"top_p,omitempty"`
+	Stop               []string        `json:"stop,omitempty"`
+	ReasoningField     string          `json:"reasoning_field,omitempty"`
+	PromptCacheKey     string          `json:"prompt_cache_key,omitempty"`
+	PreviousResponseID string          `json:"previous_response_id,omitempty"`
+	Thinking           json.RawMessage `json:"thinking,omitempty"`
+	Reasoning          json.RawMessage `json:"reasoning,omitempty"`
 	// Extra holds protocol-specific fields we don't fully understand.
 	Extra map[string]any `json:"extra,omitempty"`
+}
+
+// IRSystemBlock captures structured system prompt blocks (including cache_control).
+type IRSystemBlock struct {
+	Type         string          `json:"type"`
+	Text         string          `json:"text"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 // IRMessage is one turn in the conversation.
@@ -48,15 +61,18 @@ type IRMessage struct {
 
 // IRContent is a typed content block inside a message.
 type IRContent struct {
-	Type    string          `json:"type"`                  // text | image | tool_use | tool_result | thinking
-	Text    string          `json:"text,omitempty"`        // for type=text or thinking
-	Source  *IRImageSource  `json:"source,omitempty"`      // for type=image
-	ID      string          `json:"id,omitempty"`          // tool_use id
-	Name    string          `json:"name,omitempty"`        // tool_use function name
-	Input   json.RawMessage `json:"input,omitempty"`       // tool_use input args
-	ToolID  string          `json:"tool_use_id,omitempty"` // tool_result references tool_use
-	IsError bool            `json:"is_error,omitempty"`    // tool_result error flag
-	Extra   map[string]any  `json:"extra,omitempty"`
+	Type         string          `json:"type"`                  // text | image | tool_use | tool_result | thinking | redacted_thinking
+	Text         string          `json:"text,omitempty"`        // for type=text or thinking
+	Signature    string          `json:"signature,omitempty"`   // Anthropic thinking signature
+	Data         string          `json:"data,omitempty"`        // Anthropic redacted_thinking ciphertext data
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
+	Source       *IRImageSource  `json:"source,omitempty"`      // for type=image
+	ID           string          `json:"id,omitempty"`          // tool_use id
+	Name         string          `json:"name,omitempty"`        // tool_use function name
+	Input        json.RawMessage `json:"input,omitempty"`       // tool_use input args
+	ToolID       string          `json:"tool_use_id,omitempty"` // tool_result references tool_use
+	IsError      bool            `json:"is_error,omitempty"`    // tool_result error flag
+	Extra        map[string]any  `json:"extra,omitempty"`
 }
 
 // IRImageSource describes an inline image.
@@ -69,10 +85,11 @@ type IRImageSource struct {
 
 // IRTool declares a function tool the model may call.
 type IRTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"` // JSON Schema
-	Strict      bool            `json:"strict,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	Parameters   json.RawMessage `json:"parameters,omitempty"` // JSON Schema
+	Strict       bool            `json:"strict,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 // IRToolCall is a tool invocation made by the assistant.

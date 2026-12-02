@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/yeagoo/opencode-go-dashboard/internal/netguard"
 )
 
 // Config holds all runtime configuration loaded from environment / defaults.
@@ -16,94 +19,179 @@ type Config struct {
 	Port            string
 	AdminPassword   string
 	JWTSecret       string
+	DataEncryptionKey string
+	TokenPepper     string
 	DBPath          string
 	UpstreamTimeout int // seconds, 0 = no gateway deadline
 
-	// Go upstream base URL (without trailing slash).
-	GoBaseURL string
-	// Ollama Cloud API base URL (without trailing slash).
-	// Ollama Cloud exposes an OpenAI-compatible /v1/chat/completions endpoint
-	// which the gateway proxies to transparently.
-	OllamaBaseURL string
+	// OpenCode Inference / Go / Zen / Ollama base URLs (without trailing slash).
+	InferenceBaseURL string
+	GoBaseURL        string
+	ZenBaseURL       string
+	OllamaBaseURL    string
 
-	// ModelMappings is an optional JSON object that rewrites client-facing
-	// model names before forwarding, for example {"gpt-5.5":"glm-5.1"}.
-	ModelMappings string
-	// ModelMappingFile optionally points to a JSON file with the same mapping
-	// object shape as ModelMappings.
+	ModelMappings    string
 	ModelMappingFile string
-	// GroupMultipliers optionally maps KEY/token groups to billing multipliers.
-	// Supported formats:
-	//   - JSON object: {"go":0.8,"default":1}
-	//   - comma list:  go=0.8,default=1
 	GroupMultipliers string
+	PassthroughMode  string
 
-	// PassthroughMode controls how unknown (unregistered) models are handled:
-	//   "go"       — forward to Go upstream (legacy behavior, NOT recommended)
-	//   "disabled" — return 404 for unknown models (DEFAULT, strict mode)
-	PassthroughMode string
+	// SSRF & outbound transport policy
+	AllowedUpstreamHosts      string
+	AllowPrivateUpstreamHosts string
+	AllowInsecureUpstreamHTTP bool
+	AllowPrivateProxyHosts    bool
+
+	// Background quota & retention
+	QuotaSyncIntervalSec int
+	UsageRetentionDays   int
+	UsageMaxRows         int
+	UsageLogQueueSize    int
+	AdminLoginRateLimit  int
+
+	// Compliance headers
+	GatewayUA       string
+	InjectMissingUA bool
 }
 
 var (
-	cfg     *Config
-	cfgOnce sync.Once
+	cfgMu     sync.RWMutex
+	cfg       *Config
+	cfgLoaded bool
 )
 
 // Load reads configuration from environment variables with sensible defaults.
-// It also loads .env file from the working directory (if exists) before reading env vars.
-// It is safe to call multiple times; the first call wins.
+// Safe to call multiple times; the first call wins unless ResetForTest is used.
 func Load() *Config {
-	cfgOnce.Do(func() {
-		loadDotEnv()
-		cfg = &Config{
-			Port:             envStr("PORT", "9812"),
-			AdminPassword:    envStr("ADMIN_PASSWORD", "admin"),
-			JWTSecret:        envStr("JWT_SECRET", "opencode-go-default-secret-change-me"),
-			DBPath:           envStr("DB_PATH", "./data/opencode-sw.db"),
-			UpstreamTimeout:  envInt("UPSTREAM_TIMEOUT", 0),
-			GoBaseURL:        strings.TrimRight(envStr("GO_BASE_URL", "https://opencode.ai/zen/go"), "/"),
-			OllamaBaseURL:    strings.TrimRight(envStr("OLLAMA_BASE_URL", "https://ollama.com"), "/"),
-			ModelMappings:    envStr("MODEL_MAPPINGS", ""),
-			ModelMappingFile: envStr("MODEL_MAPPING_FILE", ""),
-			GroupMultipliers: envStr("GROUP_MULTIPLIERS", ""),
-			PassthroughMode:  envStr("PASSTHROUGH_MODE", "disabled"),
-		}
-	})
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	if cfgLoaded && cfg != nil {
+		return cfg
+	}
+	loadDotEnv()
+	goURL := strings.TrimRight(envStr("GO_BASE_URL", "https://opencode.ai/inference/go"), "/")
+	// Normalize legacy https://opencode.ai/zen/go default when INFERENCE_BASE_URL is standard.
+	if goURL == "https://opencode.ai/zen/go" && envStr("PREFER_LEGACY_ZEN_GO_URL", "") == "" {
+		goURL = "https://opencode.ai/inference/go"
+	}
+	cfg = &Config{
+		Port:                      envStr("PORT", "9812"),
+		AdminPassword:             envStr("ADMIN_PASSWORD", "admin"),
+		JWTSecret:                 envStr("JWT_SECRET", "opencode-go-default-secret-change-me"),
+		DataEncryptionKey:         envStr("DATA_ENCRYPTION_KEY", ""),
+		TokenPepper:               envStr("TOKEN_PEPPER", ""),
+		DBPath:                    envStr("DB_PATH", "./data/opencode-sw.db"),
+		UpstreamTimeout:           envInt("UPSTREAM_TIMEOUT", 0),
+		InferenceBaseURL:          strings.TrimRight(envStr("INFERENCE_BASE_URL", "https://opencode.ai/inference"), "/"),
+		GoBaseURL:                 goURL,
+		ZenBaseURL:                strings.TrimRight(envStr("ZEN_BASE_URL", "https://opencode.ai/inference"), "/"),
+		OllamaBaseURL:             strings.TrimRight(envStr("OLLAMA_BASE_URL", "https://ollama.com"), "/"),
+		ModelMappings:             envStr("MODEL_MAPPINGS", ""),
+		ModelMappingFile:          envStr("MODEL_MAPPING_FILE", ""),
+		GroupMultipliers:          envStr("GROUP_MULTIPLIERS", ""),
+		PassthroughMode:           envStr("PASSTHROUGH_MODE", "disabled"),
+		AllowedUpstreamHosts:      envStr("ALLOWED_UPSTREAM_HOSTS", ""),
+		AllowPrivateUpstreamHosts: envStr("ALLOW_PRIVATE_UPSTREAM_HOSTS", ""),
+		AllowInsecureUpstreamHTTP: envBool("ALLOW_INSECURE_UPSTREAM_HTTP", false),
+		AllowPrivateProxyHosts:    envBool("ALLOW_PRIVATE_PROXY_HOSTS", false),
+		QuotaSyncIntervalSec:      envInt("QUOTA_SYNC_INTERVAL_SEC", 180),
+		UsageRetentionDays:        envInt("USAGE_RETENTION_DAYS", 30),
+		UsageMaxRows:              envInt("USAGE_MAX_ROWS", 500000),
+		UsageLogQueueSize:         envInt("USAGE_LOG_QUEUE_SIZE", 4096),
+		AdminLoginRateLimit:       envInt("ADMIN_LOGIN_RATE_LIMIT", 10),
+		GatewayUA:                 envStr("GATEWAY_UA", "opencode-go-gateway/2.0"),
+		InjectMissingUA:           envBool("INJECT_MISSING_UA", true),
+	}
+	cfgLoaded = true
+	netguard.SetDefaultPolicy(cfg.NetguardPolicy())
 	return cfg
 }
 
-// ValidateSecurity checks for insecure default configuration and returns an
-// error if the deployment is not production-safe. This should be called at
-// startup; the process should refuse to start if any check fails.
-//
-// Checks:
-//   - ADMIN_PASSWORD must not be the default "admin"
-//   - JWT_SECRET must not be the built-in default
-//   - JWT_SECRET must be at least 32 bytes
+// Get returns the active configuration, loading defaults if not loaded yet.
+func Get() *Config {
+	cfgMu.RLock()
+	c := cfg
+	cfgMu.RUnlock()
+	if c != nil {
+		return c
+	}
+	return Load()
+}
+
+// ResetForTest installs a test Config and updates netguard default policy.
+func ResetForTest(c *Config) {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	if c == nil {
+		cfg = nil
+		cfgLoaded = false
+		netguard.SetDefaultPolicy(netguard.DefaultPolicy())
+		return
+	}
+	cp := *c
+	cfg = &cp
+	cfgLoaded = true
+	netguard.SetDefaultPolicy(cfg.NetguardPolicy())
+}
+
+// ValidateSecurity verifies startup credentials meet minimum production security requirements.
 func ValidateSecurity() error {
 	c := Get()
-	if c.AdminPassword == "admin" {
-		return fmt.Errorf("insecure configuration: ADMIN_PASSWORD is still the default 'admin' — set ADMIN_PASSWORD to a strong password")
+	pw := strings.TrimSpace(c.AdminPassword)
+	switch strings.ToLower(pw) {
+	case "", "admin", "password", "123456", "12345678", "changeme":
+		return fmt.Errorf("insecure configuration: ADMIN_PASSWORD is empty or a known weak default")
 	}
-	if c.JWTSecret == "opencode-go-default-secret-change-me" {
-		return fmt.Errorf("insecure configuration: JWT_SECRET is still the built-in default — set JWT_SECRET to a random string of at least 32 bytes")
+	if len(pw) < 8 {
+		return fmt.Errorf("insecure configuration: ADMIN_PASSWORD must be at least 8 characters")
 	}
-	if len(c.JWTSecret) < 32 {
-		return fmt.Errorf("insecure configuration: JWT_SECRET must be at least 32 bytes (current: %d) — use a random string", len(c.JWTSecret))
+	jwt := strings.TrimSpace(c.JWTSecret)
+	if jwt == "" || jwt == "opencode-go-default-secret-change-me" {
+		return fmt.Errorf("insecure configuration: JWT_SECRET is empty or still the built-in default")
+	}
+	if len(jwt) < 32 {
+		return fmt.Errorf("insecure configuration: JWT_SECRET must be at least 32 bytes (current: %d)", len(jwt))
 	}
 	return nil
 }
 
-// Get returns the already-loaded configuration (panics if Load was not called).
-func Get() *Config {
-	if cfg == nil {
-		return Load()
+// NetguardPolicy constructs an outbound SSRF policy from defaults and env overrides.
+func (c *Config) NetguardPolicy() netguard.Policy {
+	allowed := []string{
+		"opencode.ai",
+		"*.opencode.ai",
+		"ollama.com",
+		"*.ollama.com",
 	}
-	return cfg
+	for _, raw := range []string{c.InferenceBaseURL, c.GoBaseURL, c.ZenBaseURL, c.OllamaBaseURL} {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Hostname() != "" {
+			allowed = appendIfMissing(allowed, strings.ToLower(u.Hostname()))
+		}
+	}
+	for _, host := range splitCSV(c.AllowedUpstreamHosts) {
+		allowed = appendIfMissing(allowed, host)
+	}
+	return netguard.Policy{
+		AllowedHosts:           allowed,
+		AllowPrivateHosts:      splitCSV(c.AllowPrivateUpstreamHosts),
+		AllowInsecureHTTP:      c.AllowInsecureUpstreamHTTP,
+		AllowPrivateProxyHosts: c.AllowPrivateProxyHosts,
+	}
 }
 
-// GroupMultiplier returns the billing multiplier for a route/key group.
-// Missing, malformed, zero, or negative values fall back to 1.0.
+// DSN returns a modernc.org/sqlite compatible file DSN with WAL, NORMAL sync, busy timeout, and FK enabled.
+func (c *Config) DSN() string {
+	path := strings.TrimSpace(c.DBPath)
+	if path == "" || path == ":memory:" {
+		return "file:opencode_mem?mode=memory&cache=shared&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	}
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)&_txlock=immediate"
+}
+
+// GroupMultiplier returns the billing multiplier for a channel/key group.
 func GroupMultiplier(group string) float64 {
 	group = strings.TrimSpace(group)
 	if group == "" {
@@ -151,6 +239,30 @@ func parseGroupMultipliers(raw string) map[string]float64 {
 	return out
 }
 
+func appendIfMissing(slice []string, val string) []string {
+	val = strings.TrimSpace(strings.ToLower(val))
+	if val == "" {
+		return slice
+	}
+	for _, item := range slice {
+		if strings.EqualFold(item, val) {
+			return slice
+		}
+	}
+	return append(slice, val)
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func envStr(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		return v
@@ -167,19 +279,20 @@ func envInt(key string, def int) int {
 	return def
 }
 
-// DSN returns the SQLite connection string.
-func (c *Config) DSN() string {
-	return fmt.Sprintf("%s?_journal_mode=WAL&_busy_timeout=5000", c.DBPath)
+func envBool(key string, def bool) bool {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			return b
+		}
+	}
+	return def
 }
 
-// loadDotEnv reads .env file from the working directory and sets each
-// KEY=VALUE line as an environment variable. Lines starting with # or
-// empty lines are skipped. Existing env vars are NOT overridden.
 func loadDotEnv() {
 	dotPath := filepath.Join(".env")
 	f, err := os.Open(dotPath)
 	if err != nil {
-		return // .env file not found, skip silently
+		return
 	}
 	defer f.Close()
 
@@ -197,9 +310,8 @@ func loadDotEnv() {
 		val = strings.TrimSpace(val)
 		val = strings.Trim(val, "\"'")
 		if key != "" {
-			// Only set if not already in environment
 			if _, exists := os.LookupEnv(key); !exists {
-				os.Setenv(key, val)
+				_ = os.Setenv(key, val)
 			}
 		}
 	}

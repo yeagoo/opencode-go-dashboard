@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xb0or/opencode-GO/config"
+	"github.com/yeagoo/opencode-go-dashboard/config"
 )
 
 // ──────────────────────── Request conversion tests ──────────────────

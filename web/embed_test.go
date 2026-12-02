@@ -43,3 +43,28 @@ func TestAdminHandlerDisablesFallbackCaching(t *testing.T) {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
 }
+
+func TestAdminVendoredAssetsLocalAndCDNFree(t *testing.T) {
+	for _, assetPath := range []string{
+		"/admin/vendor/vue.global.prod.js",
+		"/admin/vendor/chart.umd.min.js",
+	} {
+		req := httptest.NewRequest(http.MethodGet, assetPath, nil)
+		rec := httptest.NewRecorder()
+		AdminHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.Len() < 10000 {
+			t.Fatalf("vendored asset %s failed: status=%d len=%d", assetPath, rec.Code, rec.Body.Len())
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/javascript") {
+			t.Fatalf("vendored asset %s wrong content-type: %q", assetPath, ct)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/", nil)
+	rec := httptest.NewRecorder()
+	AdminHandler().ServeHTTP(rec, req)
+	html := rec.Body.String()
+	if strings.Contains(html, "unpkg.com") || strings.Contains(html, "cdn.jsdelivr.net") {
+		t.Fatal("admin.html still references external CDN instead of vendored local assets")
+	}
+}

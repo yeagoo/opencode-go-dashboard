@@ -1,38 +1,89 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/xb0or/opencode-GO/pool"
-	"github.com/xb0or/opencode-GO/store"
+	"github.com/yeagoo/opencode-go-dashboard/pool"
+	"github.com/yeagoo/opencode-go-dashboard/store"
 )
 
-// extractToken pulls the bearer token from Authorization header (preferred) or
-// the `x-api-key` header / `api_key` query param (Anthropic-style fallbacks).
-func extractToken(c *gin.Context) string {
-	if h := c.GetHeader("Authorization"); h != "" {
-		if strings.HasPrefix(strings.ToLower(h), "bearer ") {
-			return strings.TrimSpace(h[7:])
-		}
-		return strings.TrimSpace(h)
-	}
-	if k := c.GetHeader("x-api-key"); k != "" {
-		return strings.TrimSpace(k)
-	}
-	if q := c.Query("api_key"); q != "" {
-		return strings.TrimSpace(q)
-	}
-	return ""
+var errConflictingAuth = errors.New("conflicting authentication credentials provided")
+
+func isGeminiPath(path string) bool {
+	return strings.HasPrefix(path, "/v1beta/") || strings.HasPrefix(path, "/google/v1beta/")
 }
 
-// Auth middleware validates a gateway token and stashes the *store.Token in
-// the gin context as "token". Bypassed only for /health and /v1/models (models
-// is public so clients can discover the catalog).
+// extractToken extracts a single non-conflicting gateway token and immediately
+// purges query-string credentials (?key= / ?api_key=) from c.Request.URL.
+func extractToken(c *gin.Context) (string, error) {
+	var candidates []string
+	addCandidate := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v != "" {
+			candidates = append(candidates, v)
+		}
+	}
+
+	if h := c.GetHeader("Authorization"); h != "" {
+		if len(h) >= 7 && strings.EqualFold(h[:7], "bearer ") {
+			addCandidate(h[7:])
+		} else {
+			addCandidate(h)
+		}
+	}
+	if k := c.GetHeader("x-api-key"); k != "" {
+		addCandidate(k)
+	}
+	if gk := c.GetHeader("x-goog-api-key"); gk != "" {
+		addCandidate(gk)
+	}
+
+	path := c.Request.URL.Path
+	q := c.Request.URL.Query()
+	queryModified := false
+	if isGeminiPath(path) && q.Get("key") != "" {
+		addCandidate(q.Get("key"))
+		q.Del("key")
+		queryModified = true
+	}
+	if q.Get("api_key") != "" {
+		addCandidate(q.Get("api_key"))
+		q.Del("api_key")
+		queryModified = true
+	}
+	// Purge sensitive query parameters from Request.URL immediately after extraction.
+	if queryModified {
+		c.Request.URL.RawQuery = q.Encode()
+	}
+
+	if len(candidates) == 0 {
+		return "", nil
+	}
+	first := candidates[0]
+	for _, other := range candidates[1:] {
+		if other != first {
+			return "", errConflictingAuth
+		}
+	}
+	return first, nil
+}
+
+// Auth validates a gateway token via HMAC-SHA256 hot snapshot lookup.
 func Auth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		val := extractToken(c)
+		val, err := extractToken(c)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+				"error": gin.H{
+					"type":    "invalid_request_error",
+					"message": err.Error(),
+				},
+			})
+			return
+		}
 		if val == "" {
 			abortAuth(c, "missing api key")
 			return
@@ -51,38 +102,7 @@ func Auth() gin.HandlerFunc {
 	}
 }
 
-// RequireGroup ensures the authenticated token may use the group the chosen
-// model belongs to. Must run after a handler has set "group" in the context.
-func RequireGroup() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		t, _ := c.Get("token")
-		tok, _ := t.(*store.Token)
-		group, _ := c.Get("group")
-		g, _ := group.(string)
-		if tok != nil && !pool.GroupAllowed(tok, g) {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-				"error": gin.H{
-					"type":    "permission_denied",
-					"message": "this token is not allowed to use group: " + g,
-				},
-			})
-			return
-		}
-		c.Next()
-	}
-}
-
-// RequestLimitMiddleware enforces the per-token total request cap (MaxRequests)
-// using atomic pre-reservation. Must run after Auth() so the token is
-// available in context.
-//
-// Instead of reading a snapshot of RequestsUsed and incrementing only on
-// success (which allows N concurrent requests to all pass the check when
-// only 1 slot remains), this middleware atomically increments requests_used
-// with a conditional UPDATE that checks the limit in the same statement.
-// If the request fails and should not count, incrementRequestsUsed is
-// NOT called — but the reservation was already made at entry. A rollback
-// mechanism (ReleaseRequest) can be used if the request fails early.
+// RequestLimitMiddleware enforces per-token MaxRequests using atomic DB reservation.
 func RequestLimitMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tokAny, exists := c.Get("token")
@@ -91,23 +111,12 @@ func RequestLimitMiddleware() gin.HandlerFunc {
 			return
 		}
 		tok, ok := tokAny.(*store.Token)
-		if !ok || tok == nil {
+		if !ok || tok == nil || tok.MaxRequests <= 0 {
 			c.Next()
 			return
 		}
-		// Unlimited tokens (MaxRequests <= 0) skip the DB write entirely,
-		// avoiding a write transaction on every request.
-		if tok.MaxRequests <= 0 {
-			c.Next()
-			return
-		}
-		// Atomic pre-reserve: increment + limit-check in one SQL statement.
-		// This prevents concurrent requests from all passing the check
-		// when only one slot remains.
 		reserved, err := store.TryReserveRequest(tok.ID)
 		if err != nil {
-			// Database error — return 503, NOT 403. A SQLite busy/error
-			// must not masquerade as "quota exhausted".
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
 				"error": gin.H{
 					"type":    "service_unavailable",

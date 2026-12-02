@@ -17,6 +17,7 @@ type Upstream string
 
 const (
 	UpstreamGo     Upstream = "go"
+	UpstreamZen    Upstream = "zen"
 	UpstreamOllama Upstream = "ollama"
 )
 
@@ -24,44 +25,72 @@ const (
 type Protocol string
 
 const (
-	ProtocolChat      Protocol = "chat"      // OpenAI /v1/chat/completions
-	ProtocolMessages  Protocol = "messages"  // Anthropic /v1/messages
-	ProtocolResponses Protocol = "responses" // OpenAI /v1/responses
-	ProtocolGoogle    Protocol = "google"    // Google (not implemented in phase 1)
+	ProtocolChat            Protocol = "chat"             // OpenAI /v1/chat/completions
+	ProtocolMessages        Protocol = "messages"         // Anthropic /v1/messages
+	ProtocolResponses       Protocol = "responses"        // OpenAI /v1/responses
+	ProtocolEmbeddings      Protocol = "embeddings"       // OpenAI /v1/embeddings
+	ProtocolSystemOne       Protocol = "systemone"        // OpenCode /systemone/v1/systemone or /v1/decisions
+	ProtocolGenerateContent Protocol = "generate-content" // Google Gemini /v1beta/models/{model}:{action}
+	ProtocolInteractions    Protocol = "interactions"     // Google Gemini interactions endpoint (distinct from generate-content)
+	ProtocolGoogle          Protocol = "google"           // legacy alias for compatibility
 )
 
-// UpstreamTarget holds per-upstream overrides for a model route.
-// When set, these values take precedence over the route-level fields
-// for the specific upstream. This allows Go and Ollama to use different
-// real_model IDs, protocols, and key-pool groups for the same gateway model.
-type UpstreamTarget struct {
-	RealModel string   `json:"real_model,omitempty"`
-	Protocol  Protocol `json:"protocol,omitempty"`
-	Group     string   `json:"group,omitempty"`
+// TargetCompatibility captures model-specific protocol quirks from OpenCode catalog.
+type TargetCompatibility struct {
+	ReasoningField string `json:"reasoning_field,omitempty"`
+	MediaInput     string `json:"media_input,omitempty"`
 }
 
-// ModelRoute maps a gateway-facing model id to its real upstream location.
+// TargetEndpoint describes one explicitly advertised OpenCode API endpoint for a channel.
+type TargetEndpoint struct {
+	Protocol      Protocol             `json:"protocol"`
+	BaseURL       string               `json:"base_url,omitempty"`
+	Compatibility *TargetCompatibility `json:"compatibility,omitempty"`
+	Capabilities  json.RawMessage      `json:"capabilities,omitempty"`
+}
+
+// UpstreamTarget holds per-channel configuration for a model route.
+type UpstreamTarget struct {
+	RealModel      string                    `json:"real_model,omitempty"`
+	Protocol       Protocol                  `json:"protocol,omitempty"`
+	RecommendedAPI string                    `json:"recommended_api,omitempty"`
+	Group          string                    `json:"group,omitempty"`
+	BaseURL        string                    `json:"base_url,omitempty"`
+	ReasoningField string                    `json:"reasoning_field,omitempty"`
+	Endpoints      map[string]TargetEndpoint `json:"endpoints,omitempty"`
+}
+
+// ModelRoute maps a gateway-facing model id to its channel routing and pricing metadata.
 type ModelRoute struct {
-	ID                  string                      `json:"id"`                              // gateway-facing model id, e.g. "glm-5.1"
-	Name                string                      `json:"name"`                            // display name
-	Upstream            Upstream                    `json:"upstream"`                        // primary upstream (used for routing); go | ollama
-	Upstreams           []Upstream                  `json:"upstreams,omitempty"`             // all upstreams that serve this model, e.g. ["go","ollama"]
-	UpstreamGroups      map[Upstream]string         `json:"upstream_groups,omitempty"`       // per-upstream key-pool group override; empty = use upstream name
-	Targets             map[Upstream]UpstreamTarget `json:"targets,omitempty"`               // per-upstream real_model/protocol/group overrides
-	Protocol            Protocol                    `json:"protocol"`                        // chat | messages | responses | google
-	RealModel           string                      `json:"real_model"`                      // upstream model id, e.g. "glm-5.1"
-	Group               string                      `json:"group"`                           // logical KEY-pool group name, e.g. "go"
-	ContextLen          int                         `json:"context_len"`                     // optional context window hint
-	Status              *int                        `json:"status,omitempty"`                // 0 disabled, 1 enabled; nil defaults to enabled
-	Priority            int                         `json:"priority"`                        // optional admin-defined display/routing priority
-	Tags                []string                    `json:"tags,omitempty"`                  // normalized capability tags
-	IsCustomized        bool                        `json:"is_customized,omitempty"`         // true when admin edited protected fields
-	CustomizedFields    []string                    `json:"customized_fields,omitempty"`     // fields protected from automatic sync
-	OpenRouterID        string                      `json:"openrouter_id,omitempty"`         // matched OpenRouter model id
-	OpenRouterName      string                      `json:"openrouter_name,omitempty"`       // matched OpenRouter display name
-	OpenRouterMatchedBy string                      `json:"openrouter_matched_by,omitempty"` // matching strategy used during enrichment
+	ID                  string                      `json:"id"`
+	Name                string                      `json:"name"`
+	CanonicalID         string                      `json:"canonical_id,omitempty"`
+	ModelType           string                      `json:"model_type,omitempty"` // chat | embedding | decision
+	Upstream            Upstream                    `json:"upstream"`
+	Upstreams           []Upstream                  `json:"upstreams,omitempty"`
+	UpstreamGroups      map[Upstream]string         `json:"upstream_groups,omitempty"`
+	Targets             map[Upstream]UpstreamTarget `json:"targets,omitempty"`
+	Protocol            Protocol                    `json:"protocol"`
+	RealModel           string                      `json:"real_model"`
+	Group               string                      `json:"group"`
+	ContextLen          int                         `json:"context_len"`
+	InputLimit          int                         `json:"input_limit,omitempty"`
+	OutputLimit         int                         `json:"output_limit,omitempty"`
+	Status              *int                        `json:"status,omitempty"`
+	Priority            int                         `json:"priority"`
+	Tags                []string                    `json:"tags,omitempty"`
+	CapabilitiesJSON    string                      `json:"capabilities_json,omitempty"`
+	CostJSON            string                      `json:"cost_json,omitempty"`
+	ModalitiesJSON      string                      `json:"modalities_json,omitempty"`
+	GoLimitsJSON        string                      `json:"go_limits_json,omitempty"`
+	RawMetadataJSON     string                      `json:"raw_metadata_json,omitempty"`
+	IsCustomized        bool                        `json:"is_customized,omitempty"`
+	CustomizedFields    []string                    `json:"customized_fields,omitempty"`
+	OpenRouterID        string                      `json:"openrouter_id,omitempty"`
+	OpenRouterName      string                      `json:"openrouter_name,omitempty"`
+	OpenRouterMatchedBy string                      `json:"openrouter_matched_by,omitempty"`
 	Architecture        *ModelArchitecture          `json:"architecture,omitempty"`
-	Pricing             map[string]string           `json:"pricing,omitempty"` // per-token OpenRouter prices as strings
+	Pricing             map[string]string           `json:"pricing,omitempty"`
 	SupportedParameters []string                    `json:"supported_parameters,omitempty"`
 	Description         string                      `json:"description,omitempty"`
 	KnowledgeCutoff     string                      `json:"knowledge_cutoff,omitempty"`
@@ -149,6 +178,93 @@ func (m ModelRoute) TargetProtocol(u Upstream) Protocol {
 		}
 	}
 	return m.Protocol
+}
+
+// TargetEndpoint looks up an explicitly advertised OpenCode endpoint on channel u
+// matching proto (e.g., "chat-completions", "messages", "responses", "generate-content").
+func (m ModelRoute) TargetEndpoint(u Upstream, proto Protocol) (TargetEndpoint, bool) {
+	if m.Targets == nil {
+		return TargetEndpoint{}, false
+	}
+	t, ok := m.Targets[u]
+	if !ok || len(t.Endpoints) == 0 {
+		return TargetEndpoint{}, false
+	}
+	apiKey := OpenCodeAPIKeyForProtocol(proto)
+	if ep, exists := t.Endpoints[apiKey]; exists {
+		return ep, true
+	}
+	return TargetEndpoint{}, false
+}
+
+// TargetBaseURL returns the channel-specific base URL for proto on upstream u.
+func (m ModelRoute) TargetBaseURL(u Upstream, proto Protocol) string {
+	if ep, ok := m.TargetEndpoint(u, proto); ok && ep.BaseURL != "" {
+		return strings.TrimRight(ep.BaseURL, "/")
+	}
+	if m.Targets != nil {
+		if t, ok := m.Targets[u]; ok && t.BaseURL != "" && (t.Protocol == "" || t.Protocol == proto) {
+			return strings.TrimRight(t.BaseURL, "/")
+		}
+	}
+	return ""
+}
+
+// TargetReasoningField returns the compatibility reasoning field advertised for channel u.
+func (m ModelRoute) TargetReasoningField(u Upstream, proto Protocol) string {
+	if ep, ok := m.TargetEndpoint(u, proto); ok && ep.Compatibility != nil && ep.Compatibility.ReasoningField != "" {
+		return ep.Compatibility.ReasoningField
+	}
+	if m.Targets != nil {
+		if t, ok := m.Targets[u]; ok && t.ReasoningField != "" {
+			return t.ReasoningField
+		}
+	}
+	return ""
+}
+
+// OpenCodeAPIKeyForProtocol maps an internal Protocol to OpenCode catalog's api key.
+func OpenCodeAPIKeyForProtocol(p Protocol) string {
+	switch p {
+	case ProtocolChat:
+		return "chat-completions"
+	case ProtocolMessages:
+		return "messages"
+	case ProtocolResponses:
+		return "responses"
+	case ProtocolEmbeddings:
+		return "embeddings"
+	case ProtocolSystemOne:
+		return "systemone"
+	case ProtocolGenerateContent, ProtocolGoogle:
+		return "generate-content"
+	case ProtocolInteractions:
+		return "interactions"
+	default:
+		return string(p)
+	}
+}
+
+// ProtocolFromOpenCodeAPI maps an OpenCode catalog api.<key> identifier to Protocol.
+func ProtocolFromOpenCodeAPI(key string) (Protocol, bool) {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "chat-completions":
+		return ProtocolChat, true
+	case "messages":
+		return ProtocolMessages, true
+	case "responses":
+		return ProtocolResponses, true
+	case "embeddings":
+		return ProtocolEmbeddings, true
+	case "systemone":
+		return ProtocolSystemOne, true
+	case "generate-content":
+		return ProtocolGenerateContent, true
+	case "interactions":
+		return ProtocolInteractions, true
+	default:
+		return "", false
+	}
 }
 
 // TargetGroup returns the key-pool group to use for the given upstream.
@@ -244,12 +360,14 @@ func RemoveModel(id string) {
 	delete(routes, id)
 }
 
-// BaseURLFor returns the upstream base URL for a given upstream kind.
+// BaseURLFor returns the upstream base URL for a given channel kind.
 func BaseURLFor(u Upstream) string {
 	c := Get()
 	switch u {
 	case UpstreamGo:
 		return c.GoBaseURL
+	case UpstreamZen:
+		return c.ZenBaseURL
 	case UpstreamOllama:
 		return c.OllamaBaseURL
 	default:
@@ -634,30 +752,18 @@ func sortModelRoutes(ms []ModelRoute) {
 	})
 }
 
-// ValidUpstreams contains all recognized upstream names.
-var ValidUpstreams = []Upstream{UpstreamGo, UpstreamOllama}
+// ValidUpstreams contains all recognized upstream channel names in default priority order.
+var ValidUpstreams = []Upstream{UpstreamGo, UpstreamZen, UpstreamOllama}
 
 // IsValidUpstream returns true if the given upstream is recognized.
 func IsValidUpstream(u Upstream) bool {
-	return u == UpstreamGo || u == UpstreamOllama
+	return u == UpstreamGo || u == UpstreamZen || u == UpstreamOllama
 }
 
 // ValidateModelRoute checks invariants on a fully-merged ModelRoute.
-// It should be called after all field merging (defaults, sync, admin edits)
-// to ensure the route is internally consistent.
-//
-// Invariants checked:
-//   - Upstream must be a valid upstream name.
-//   - Upstreams must not be empty.
-//   - Upstream must appear in Upstreams.
-//   - All Upstreams entries must be valid upstream names.
-//   - All UpstreamGroups keys must be valid and appear in Upstreams.
-//   - All Targets keys must be valid and appear in Upstreams.
-//
-// Returns nil if valid, or an error describing the first violation.
 func ValidateModelRoute(m ModelRoute) error {
 	if !IsValidUpstream(m.Upstream) {
-		return fmt.Errorf("invalid primary upstream %q (valid: go, ollama)", m.Upstream)
+		return fmt.Errorf("invalid primary upstream %q (valid: go, zen, ollama)", m.Upstream)
 	}
 	if len(m.Upstreams) == 0 {
 		return fmt.Errorf("upstreams list must not be empty")
@@ -665,7 +771,7 @@ func ValidateModelRoute(m ModelRoute) error {
 	upstreamSet := make(map[Upstream]bool, len(m.Upstreams))
 	for _, u := range m.Upstreams {
 		if !IsValidUpstream(u) {
-			return fmt.Errorf("invalid upstream %q in upstreams list (valid: go, ollama)", u)
+			return fmt.Errorf("invalid upstream %q in upstreams list (valid: go, zen, ollama)", u)
 		}
 		upstreamSet[u] = true
 	}
@@ -674,7 +780,7 @@ func ValidateModelRoute(m ModelRoute) error {
 	}
 	for k := range m.UpstreamGroups {
 		if !IsValidUpstream(k) {
-			return fmt.Errorf("invalid upstream %q in upstream_groups keys (valid: go, ollama)", k)
+			return fmt.Errorf("invalid upstream %q in upstream_groups keys (valid: go, zen, ollama)", k)
 		}
 		if !upstreamSet[k] {
 			return fmt.Errorf("upstream_groups key %q not found in upstreams list %v", k, m.Upstreams)
@@ -682,7 +788,7 @@ func ValidateModelRoute(m ModelRoute) error {
 	}
 	for k := range m.Targets {
 		if !IsValidUpstream(k) {
-			return fmt.Errorf("invalid upstream %q in targets keys (valid: go, ollama)", k)
+			return fmt.Errorf("invalid upstream %q in targets keys (valid: go, zen, ollama)", k)
 		}
 		if !upstreamSet[k] {
 			return fmt.Errorf("targets key %q not found in upstreams list %v", k, m.Upstreams)
@@ -692,13 +798,12 @@ func ValidateModelRoute(m ModelRoute) error {
 }
 
 // ValidateAndNormalizeUpstreams validates and deduplicates an upstream list.
-// Returns the deduplicated list (preserving original order) or an error.
 func ValidateAndNormalizeUpstreams(upstreams []Upstream, groups map[Upstream]string) ([]Upstream, error) {
 	seen := make(map[Upstream]bool)
 	out := make([]Upstream, 0, len(upstreams))
 	for _, u := range upstreams {
 		if !IsValidUpstream(u) {
-			return nil, fmt.Errorf("unknown upstream %q (valid: go, ollama)", u)
+			return nil, fmt.Errorf("unknown upstream %q (valid: go, zen, ollama)", u)
 		}
 		if seen[u] {
 			continue
@@ -711,7 +816,7 @@ func ValidateAndNormalizeUpstreams(upstreams []Upstream, groups map[Upstream]str
 	}
 	for k, v := range groups {
 		if !IsValidUpstream(k) {
-			return nil, fmt.Errorf("unknown upstream group key %q (valid: go, ollama)", k)
+			return nil, fmt.Errorf("unknown upstream group key %q (valid: go, zen, ollama)", k)
 		}
 		if strings.TrimSpace(v) == "" {
 			return nil, fmt.Errorf("upstream group %q has empty value", k)

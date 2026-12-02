@@ -6,7 +6,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/xb0or/opencode-GO/protocol"
+	"github.com/yeagoo/opencode-go-dashboard/protocol"
 )
 
 // responsesTerminalState tracks the final state of a Responses SSE stream.

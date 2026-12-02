@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,12 +19,104 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/xb0or/opencode-GO/config"
-	"github.com/xb0or/opencode-GO/internal/router"
-	"github.com/xb0or/opencode-GO/pool"
-	"github.com/xb0or/opencode-GO/protocol"
-	"github.com/xb0or/opencode-GO/store"
+	"github.com/yeagoo/opencode-go-dashboard/config"
+	"github.com/yeagoo/opencode-go-dashboard/internal/router"
+	"github.com/yeagoo/opencode-go-dashboard/pool"
+	"github.com/yeagoo/opencode-go-dashboard/protocol"
+	"github.com/yeagoo/opencode-go-dashboard/internal/netguard"
+	"github.com/yeagoo/opencode-go-dashboard/store"
+	"github.com/yeagoo/opencode-go-dashboard/upstream"
 )
+
+
+func TestMain(m *testing.M) {
+	cfg := config.Get()
+	cfg.AllowPrivateUpstreamHosts = "127.0.0.1"
+	netguard.SetDefaultPolicy(cfg.NetguardPolicy())
+	upstream.CloseIdleConnections()
+	os.Exit(m.Run())
+}
+
+func mustSeedKey(t *testing.T, value, group, label string) *store.Key {
+	t.Helper()
+	ch := "go"
+	kg := group
+	switch strings.ToLower(strings.TrimSpace(group)) {
+	case "", "go":
+		ch = "go"
+		kg = ""
+	case "zen":
+		ch = "zen"
+		kg = ""
+	case "ollama":
+		ch = "ollama"
+		kg = ""
+	}
+	k, err := store.CreateKey(store.CreateKeyInput{
+		Channel:  ch,
+		KeyGroup: kg,
+		Value:    value,
+		Label:    label,
+		Weight:   1,
+	})
+	if err != nil {
+		t.Fatalf("CreateKey(%q, %q): %v", ch, value, err)
+	}
+	return k
+}
+
+func mustReloadKey(t *testing.T, id uint) store.Key {
+	t.Helper()
+	k, err := store.GetKeyByID(id)
+	if err != nil {
+		t.Fatalf("GetKeyByID(%d): %v", id, err)
+	}
+	return *k
+}
+
+func mustFindKeyByValue(t *testing.T, val string) store.Key {
+	t.Helper()
+	keys, err := store.ListKeys("")
+	if err != nil {
+		t.Fatalf("ListKeys: %v", err)
+	}
+	for _, k := range keys {
+		if k.Value == val {
+			return k
+		}
+	}
+	t.Fatalf("key with value %q not found", val)
+	return store.Key{}
+}
+
+func mustReloadToken(t *testing.T, id uint) store.Token {
+	t.Helper()
+	tk, err := store.GetTokenByID(id)
+	if err != nil {
+		t.Fatalf("GetTokenByID(%d): %v", id, err)
+	}
+	return *tk
+}
+
+func mustFirstUsageLog(t *testing.T) store.UsageLog {
+	t.Helper()
+	store.FlushUsageLogs(context.Background())
+	res, err := store.QueryUsageLogs(context.Background(), store.UsageFilter{Page: 1, PageSize: 1, SortOrder: "asc"})
+	if err != nil || len(res.Items) == 0 {
+		t.Fatalf("load usage log failed (err=%v, items=%d)", err, len(res.Items))
+	}
+	return res.Items[0]
+}
+
+func mustAllUsageLogs(t *testing.T) []store.UsageLog {
+	t.Helper()
+	store.FlushUsageLogs(context.Background())
+	res, err := store.QueryUsageLogs(context.Background(), store.UsageFilter{Page: 1, PageSize: 200, SortOrder: "asc"})
+	if err != nil {
+		t.Fatalf("load usage logs failed: %v", err)
+	}
+	return res.Items
+}
 
 type cancelAfterFirstEventReader struct {
 	event []byte
@@ -119,10 +213,7 @@ func TestCrossProtocolStreamContextCanceledDoesNotMarkKey(t *testing.T) {
 		t.Fatalf("init test db: %v", err)
 	}
 
-	key := &store.Key{Value: "stream-key", Group: "go", Enabled: true, Weight: 1}
-	if err := store.DB().Create(key).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	key := mustSeedKey(t, "stream-key", "go", "")
 
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", http.NoBody)
@@ -151,10 +242,7 @@ func TestCrossProtocolStreamContextCanceledDoesNotMarkKey(t *testing.T) {
 		t.Fatalf("response status = %d, want 200 after the first SSE event was committed", c.Writer.Status())
 	}
 
-	var refreshed store.Key
-	if err := store.DB().First(&refreshed, key.ID).Error; err != nil {
-		t.Fatalf("reload key: %v", err)
-	}
+	refreshed := mustReloadKey(t, key.ID)
 	if refreshed.FailCount != 0 {
 		t.Fatalf("client context cancellation must not increment fail_count: %d", refreshed.FailCount)
 	}
@@ -419,7 +507,7 @@ func TestEstimateUsageCostSeparatesCachedPromptTokens(t *testing.T) {
 	}
 	got := estimateUsageCost(route, usage)
 	want := float64(80)*0.01 + float64(30)*0.02 + float64(40)*0.001
-	if got != want {
+	if math.Abs(got-want) > 1e-12 {
 		t.Fatalf("cost = %v, want %v", got, want)
 	}
 }
@@ -462,15 +550,7 @@ func TestProxyLogsFinalCostWithGroupMultiplier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -483,10 +563,7 @@ func TestProxyLogsFinalCostWithGroupMultiplier(t *testing.T) {
 		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
 
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	if logRow.TotalCost != 2.0 || logRow.ActualCost != 1.6 || logRow.AccountCost != 1.6 || logRow.GroupMultiplier != 0.8 {
 		t.Fatalf("unexpected cost fields: %#v", logRow)
 	}
@@ -637,15 +714,7 @@ func TestProxyAppliesModelMappingAndContentLength(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -709,15 +778,7 @@ func TestProxyInvalidJSONIsForwardedUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -773,15 +834,7 @@ func TestProxyStripsAcceptEncodingAndDecodesGzipUpstreamResponse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -835,15 +888,7 @@ func TestProxyMappedStreamResponseIsPassedThrough(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -906,15 +951,7 @@ func TestProxyLogsSameProtocolStreamUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -930,10 +967,7 @@ func TestProxyLogsSameProtocolStreamUsage(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"usage"`) {
 		t.Fatalf("stream usage chunk was not forwarded: %s", w.Body.String())
 	}
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	if !logRow.Stream || logRow.InputTokens != 12 || logRow.OutputTokens != 8 || logRow.TotalTokens != 20 {
 		t.Fatalf("unexpected stream usage log: %#v", logRow)
 	}
@@ -981,15 +1015,7 @@ func TestProxyLogsRawCrossProtocolCacheUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -1002,10 +1028,7 @@ func TestProxyLogsRawCrossProtocolCacheUsage(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	if logRow.InputTokens != 110 || logRow.OutputTokens != 25 ||
 		logRow.CacheTokens != 60 || logRow.CacheReadTokens != 60 ||
 		logRow.CacheCreationTokens != 10 || logRow.TotalTokens != 195 {
@@ -1050,14 +1073,8 @@ func TestProxyRetriesNextKeyAndLogsUpstreamError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	badKey := &store.Key{Value: "bad-upstream-key", Group: "go", Label: "bad", Enabled: true, Weight: 1}
-	goodKey := &store.Key{Value: "good-upstream-key", Group: "go", Label: "good", Enabled: true, Weight: 1}
-	if err := store.DB().Create(badKey).Error; err != nil {
-		t.Fatalf("create bad key: %v", err)
-	}
-	if err := store.DB().Create(goodKey).Error; err != nil {
-		t.Fatalf("create good key: %v", err)
-	}
+	badKey := mustSeedKey(t, "bad-upstream-key", "go", "bad")
+	_ = mustSeedKey(t, "good-upstream-key", "go", "good")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -1077,25 +1094,31 @@ func TestProxyRetriesNextKeyAndLogsUpstreamError(t *testing.T) {
 		t.Fatalf("unexpected key order: %#v", auths)
 	}
 
-	var logs []store.UsageLog
-	if err := store.DB().Order("id asc").Find(&logs).Error; err != nil {
-		t.Fatalf("load logs: %v", err)
+	logs := mustAllUsageLogs(t)
+	if len(logs) != 1 {
+		t.Fatalf("usage logs = %d, want 1 consolidated logical request: %#v", len(logs), logs)
 	}
-	if len(logs) != 2 {
-		t.Fatalf("usage logs = %d, want 2: %#v", len(logs), logs)
+	if logs[0].AttemptCount != 2 {
+		t.Fatalf("attempt_count = %d, want 2", logs[0].AttemptCount)
 	}
-	if logs[0].StatusCode != http.StatusUnauthorized {
-		t.Fatalf("first log status = %d, want 401", logs[0].StatusCode)
+	if logs[0].StatusCode != http.StatusOK || logs[0].Error != "" {
+		t.Fatalf("final consolidated log = %#v, want 200 success", logs[0])
 	}
-	if !strings.Contains(logs[0].Error, "bad upstream key") {
-		t.Fatalf("first log error missing upstream message: %q", logs[0].Error)
+	attempts, err := store.GetUsageLogAttempts(context.Background(), logs[0].RequestID)
+	if err != nil {
+		t.Fatalf("GetUsageLogAttempts: %v", err)
 	}
-	if logs[1].StatusCode != http.StatusOK || logs[1].Error != "" {
-		t.Fatalf("second log = %#v, want successful final attempt", logs[1])
+	if len(attempts) != 2 {
+		t.Fatalf("request_attempts = %d, want 2: %#v", len(attempts), attempts)
+	}
+	if attempts[0].StatusCode != http.StatusUnauthorized || !strings.Contains(attempts[0].ErrorDetail, "bad upstream key") {
+		t.Fatalf("first attempt = %#v, want 401 with bad upstream key", attempts[0])
+	}
+	if attempts[1].StatusCode != http.StatusOK || attempts[1].ErrorDetail != "" {
+		t.Fatalf("second attempt = %#v, want 200 success", attempts[1])
 	}
 
-	var refreshedBad store.Key
-	store.DB().First(&refreshedBad, badKey.ID)
+	refreshedBad := mustReloadKey(t, badKey.ID)
 	if refreshedBad.FailCount != 1 {
 		t.Fatalf("bad key fail_count = %d, want 1", refreshedBad.FailCount)
 	}
@@ -1131,12 +1154,8 @@ func TestProxyLogsFinalUpstreamErrorBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	key := &store.Key{Value: "only-upstream-key", Group: "go", Label: "only", Enabled: true, Weight: 1}
-	if err := store.DB().Create(key).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
-
-	r := NewRouter(pool.NewPicker())
+	_ = mustSeedKey(t, "only-upstream-key", "go", "only")
+r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		bytes.NewBufferString(`{"model":"final-error-model","messages":[]}`))
 	req.Header.Set("Authorization", "Bearer "+tok.Token)
@@ -1156,10 +1175,7 @@ func TestProxyLogsFinalUpstreamErrorBody(t *testing.T) {
 		t.Fatalf("client did not receive a generic error message: %s", w.Body.String())
 	}
 
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	if logRow.StatusCode != http.StatusPaymentRequired {
 		t.Fatalf("log status = %d, want 402", logRow.StatusCode)
 	}
@@ -1204,9 +1220,7 @@ func TestProxyStripsToolChoiceForReasoningModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{Value: "upstream-key", Group: "go", Label: "only", Enabled: true, Weight: 1}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "only")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
@@ -1252,9 +1266,7 @@ func TestProxyNetworkErrorHidesUpstreamURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{Value: "upstream-key", Group: "go", Label: "only", Enabled: true, Weight: 1}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "only")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -1276,10 +1288,7 @@ func TestProxyNetworkErrorHidesUpstreamURL(t *testing.T) {
 		t.Fatalf("client did not receive a generic error message: %s", body)
 	}
 
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	// The raw network error is kept in the admin log for debugging.
 	if !strings.Contains(logRow.Error, "failed to reach upstream") {
 		t.Fatalf("log error missing network failure detail: %q", logRow.Error)
@@ -1423,15 +1432,7 @@ func TestMultiUpstreamSingleGo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -1496,24 +1497,8 @@ func TestMultiUpstreamFirstGoSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "go-key",
-		Group:   "go",
-		Label:   "go-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "ollama-key",
-		Group:   "ollama",
-		Label:   "ollama-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -1578,24 +1563,8 @@ func TestMultiUpstreamFirstGoFailsSecondOllamaSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "go-key",
-		Group:   "go",
-		Label:   "go-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "ollama-key",
-		Group:   "ollama",
-		Label:   "ollama-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -1657,24 +1626,8 @@ func TestMultiUpstreamAllFail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "go-key",
-		Group:   "go",
-		Label:   "go-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "ollama-key",
-		Group:   "ollama",
-		Label:   "ollama-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -1783,15 +1736,7 @@ func TestMultiUpstreamCrossProtocolEndpointPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	// Client sends a Messages-format request to /v1/messages.
@@ -1867,15 +1812,7 @@ func TestMultiUpstreamLegacyGroupFallback(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Key in the "premium" group.
-	if err := store.DB().Create(&store.Key{
-		Value:   "premium-key",
-		Group:   "premium",
-		Label:   "premium-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create premium key: %v", err)
-	}
+	_ = mustSeedKey(t, "premium-key", "premium", "premium-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -1890,10 +1827,7 @@ func TestMultiUpstreamLegacyGroupFallback(t *testing.T) {
 	}
 
 	// Verify the usage log has the correct group and multiplier.
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	if logRow.Group != "premium" {
 		t.Fatalf("usage log group = %q, want premium", logRow.Group)
 	}
@@ -1949,14 +1883,8 @@ func TestMultiUpstreamFirstKeyTimeoutSecondKeySucceeds(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Two keys in the same group — first will timeout, second should succeed.
-	key1 := &store.Key{Value: "slow-key", Group: "go", Label: "slow", Enabled: true, Weight: 1}
-	key2 := &store.Key{Value: "fast-key", Group: "go", Label: "fast", Enabled: true, Weight: 1}
-	if err := store.DB().Create(key1).Error; err != nil {
-		t.Fatalf("create key1: %v", err)
-	}
-	if err := store.DB().Create(key2).Error; err != nil {
-		t.Fatalf("create key2: %v", err)
-	}
+	_ = mustSeedKey(t, "slow-key", "go", "slow")
+	_ = mustSeedKey(t, "fast-key", "go", "fast")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -1966,11 +1894,15 @@ func TestMultiUpstreamFirstKeyTimeoutSecondKeySucceeds(t *testing.T) {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	if w.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504 (outcome_unknown non-replay); body=%s", w.Code, w.Body.String())
 	}
-	if got := attemptCount.Load(); got != 2 {
-		t.Fatalf("upstream attempts = %d, want 2 (first timeout, second success)", got)
+	if got := attemptCount.Load(); got != 1 {
+		t.Fatalf("upstream attempts = %d, want 1 (post-send timeout must NOT replay to second key)", got)
+	}
+	logs := mustAllUsageLogs(t)
+	if len(logs) != 1 || logs[0].OutcomeStatus != store.OutcomeUnknown {
+		t.Fatalf("expected 1 usage log with OutcomeUnknown, got %#v", logs)
 	}
 }
 
@@ -2023,15 +1955,7 @@ func TestMultiUpstreamTimeoutAfterHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "upstream-key",
-		Group:   "go",
-		Label:   "test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -2094,15 +2018,7 @@ func TestMultiUpstreamCustomGroup(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Key in the "premium" group.
-	if err := store.DB().Create(&store.Key{
-		Value:   "premium-key",
-		Group:   "premium",
-		Label:   "premium-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create premium key: %v", err)
-	}
+	_ = mustSeedKey(t, "premium-key", "premium", "premium-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -2117,10 +2033,7 @@ func TestMultiUpstreamCustomGroup(t *testing.T) {
 	}
 
 	// Verify the usage log has the correct group and multiplier.
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	if logRow.Group != "premium" {
 		t.Fatalf("usage log group = %q, want premium", logRow.Group)
 	}
@@ -2171,15 +2084,7 @@ func TestMultiUpstreamOllamaNoKeysGoSucceeds(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Only create a Go key — no Ollama key.
-	if err := store.DB().Create(&store.Key{
-		Value:   "go-key",
-		Group:   "go",
-		Label:   "go-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -2253,24 +2158,8 @@ func TestMultiUpstreamCrossProtocolFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "go-key",
-		Group:   "go",
-		Label:   "go-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "ollama-key",
-		Group:   "ollama",
-		Label:   "ollama-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	// Client sends a Chat-format request.
@@ -2355,24 +2244,8 @@ func TestMultiUpstreamClientCancelStops(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "go-key",
-		Group:   "go",
-		Label:   "go-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "ollama-key",
-		Group:   "ollama",
-		Label:   "ollama-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	// Create a request with a cancel context.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2444,11 +2317,7 @@ func TestMultiUpstreamOllamaConversionFailsGoSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages",
@@ -2531,16 +2400,8 @@ func TestMultiUpstreamOllamaFirstClientCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "ollama-key", Group: "ollama", Label: "ollama-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
 
 	// Create a request with a cancel context.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2617,16 +2478,8 @@ func TestMultiUpstreamOllamaLastReturns429(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "ollama-key", Group: "ollama", Label: "ollama-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -2687,11 +2540,7 @@ func TestMultiUpstreamOllamaBodyClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "ollama-key", Group: "ollama", Label: "ollama-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	// Make 3 sequential requests to verify no connection leak.
 	for i := 0; i < 3; i++ {
@@ -2760,15 +2609,7 @@ func TestMultiUpstreamTokenAllowedOnlyMappedGroup(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Key in the "premium-go" group.
-	if err := store.DB().Create(&store.Key{
-		Value:   "premium-key",
-		Group:   "premium-go",
-		Label:   "premium-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create premium-go key: %v", err)
-	}
+	_ = mustSeedKey(t, "premium-key", "premium-go", "premium-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -2783,10 +2624,7 @@ func TestMultiUpstreamTokenAllowedOnlyMappedGroup(t *testing.T) {
 	}
 
 	// Verify the usage log has the mapped group, not the original "go".
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	if logRow.Group != "premium-go" {
 		t.Fatalf("usage log group = %q, want premium-go", logRow.Group)
 	}
@@ -2835,15 +2673,7 @@ func TestMultiUpstreamTokenAllowedOnlyMappedGroupSkipsUnmapped(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Key in the "premium-go" group.
-	if err := store.DB().Create(&store.Key{
-		Value:   "premium-key",
-		Group:   "premium-go",
-		Label:   "premium-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create premium-go key: %v", err)
-	}
+	_ = mustSeedKey(t, "premium-key", "premium-go", "premium-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -2858,10 +2688,7 @@ func TestMultiUpstreamTokenAllowedOnlyMappedGroupSkipsUnmapped(t *testing.T) {
 	}
 
 	// Verify the usage log has the mapped group, not the original "go".
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	if logRow.Group != "premium-go" {
 		t.Fatalf("usage log group = %q, want premium-go", logRow.Group)
 	}
@@ -2971,15 +2798,7 @@ func TestLastUpstreamErrorDoesNotPreserveStaleEntityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "go-key",
-		Group:   "go",
-		Label:   "go-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
 
 	body := `{"model":"entity-headers-model","messages":[{"role":"user","content":"hi"}]}`
 	req, _ := http.NewRequest("POST", "/v1/chat/completions", bytes.NewReader([]byte(body)))
@@ -3060,15 +2879,7 @@ func TestAllowedPrimaryFailureIsNotOverriddenByDisallowedFallback(t *testing.T) 
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "go-key",
-		Group:   "go",
-		Label:   "go-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
 
 	body := `{"model":"primary-fail-model","messages":[{"role":"user","content":"hi"}]}`
 	req, _ := http.NewRequest("POST", "/v1/chat/completions", bytes.NewReader([]byte(body)))
@@ -3120,15 +2931,7 @@ func TestDisallowedPrimaryFallbackToAllowedSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value:   "ollama-key",
-		Group:   "ollama",
-		Label:   "ollama-test",
-		Enabled: true,
-		Weight:  1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	body := `{"model":"disallowed-primary-model","messages":[{"role":"user","content":"hi"}]}`
 	req, _ := http.NewRequest("POST", "/v1/chat/completions", bytes.NewReader([]byte(body)))
@@ -3198,11 +3001,7 @@ func TestP0_2_FirstEventDeliveredDuringUpstreamPause(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	// Use a real HTTP server + client so we can observe streaming behavior.
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
@@ -3320,11 +3119,7 @@ func TestP0_2_MultipleSmallEventsFlushedPromptly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -3520,17 +3315,9 @@ func TestP0_1_NonRetryable400DoesNotSwitchKey(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	for _, k := range []string{"go-key-1", "go-key-2"} {
-		if err := store.DB().Create(&store.Key{
-			Value: k, Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-		}).Error; err != nil {
-			t.Fatalf("create go key %s: %v", k, err)
-		}
+		_ = mustSeedKey(t, k, "go", "go-test")
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "ollama-key", Group: "ollama", Label: "ollama-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -3608,16 +3395,8 @@ func TestP0_1_NonRetryable404DoesNotSwitchUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "ollama-key", Group: "ollama", Label: "ollama-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -3689,16 +3468,8 @@ func TestP0_1_NonRetryable400OllamaPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "ollama-key", Group: "ollama", Label: "ollama-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -3790,11 +3561,7 @@ func TestP0_3_CrossProtocolSSEIncremental(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	// Use a real HTTP server + client so we can observe streaming behavior.
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
@@ -3931,11 +3698,7 @@ func TestP0_3_CrossProtocolSSEMultipleEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -4045,11 +3808,7 @@ func TestP0_4_OversizedRequestReturns413(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -4139,11 +3898,7 @@ func TestP1_1_UnlimitedTokenNoDBWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 	for i := 0; i < 3; i++ {
@@ -4159,10 +3914,7 @@ func TestP1_1_UnlimitedTokenNoDBWrite(t *testing.T) {
 	}
 
 	// requests_used must still be 0 — the unlimited token skipped DB writes.
-	var refreshed store.Token
-	if err := store.DB().First(&refreshed, tok.ID).Error; err != nil {
-		t.Fatalf("reload token: %v", err)
-	}
+	refreshed := mustReloadToken(t, tok.ID)
 	if refreshed.RequestsUsed != 0 {
 		t.Errorf("unlimited token requests_used = %d, want 0 (no DB write should happen)", refreshed.RequestsUsed)
 	}
@@ -4197,11 +3949,7 @@ func TestP1_1_QuotaExhaustedReturns403(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 
@@ -4231,10 +3979,7 @@ func TestP1_1_QuotaExhaustedReturns403(t *testing.T) {
 	}
 
 	// requests_used must be 1 (exactly at the cap).
-	var refreshed store.Token
-	if err := store.DB().First(&refreshed, tok.ID).Error; err != nil {
-		t.Fatalf("reload token: %v", err)
-	}
+	refreshed := mustReloadToken(t, tok.ID)
 	if refreshed.RequestsUsed != 1 {
 		t.Errorf("quota token requests_used = %d, want 1", refreshed.RequestsUsed)
 	}
@@ -4256,18 +4001,14 @@ func TestP1_1_MiddlewareDBErrorReturns503(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 
-	// Close the underlying SQL connection so TryReserveRequest fails.
-	sqlDB, err := store.DB().DB()
-	if err != nil {
-		t.Fatalf("get sql.DB: %v", err)
-	}
-	_ = sqlDB.Close()
+	// Close the store so TryReserveRequest fails.
+	_ = store.Close()
 
 	// Build a minimal gin engine with ONLY the RequestLimitMiddleware and a
 	// dummy handler. We inject the token into the context to bypass Auth.
 	r := gin.New()
 	r.Use(func(c *gin.Context) {
-		c.Set("token", tok)
+		c.Set("token", tok.StoreToken())
 		c.Next()
 	}, RequestLimitMiddleware())
 	r.POST("/v1/chat/completions", func(c *gin.Context) {
@@ -4324,11 +4065,7 @@ func TestP1_1_ConcurrentMaxRequests(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	r := NewRouter(pool.NewPicker())
 
@@ -4378,10 +4115,7 @@ func TestP1_1_ConcurrentMaxRequests(t *testing.T) {
 		t.Error("no requests were accepted — test is vacuous")
 	}
 	// requests_used must not exceed the cap.
-	var refreshed store.Token
-	if err := store.DB().First(&refreshed, tok.ID).Error; err != nil {
-		t.Fatalf("reload token: %v", err)
-	}
+	refreshed := mustReloadToken(t, tok.ID)
 	if refreshed.RequestsUsed > cap {
 		t.Errorf("requests_used = %d, must not exceed cap %d", refreshed.RequestsUsed, cap)
 	}
@@ -4452,16 +4186,8 @@ func TestR2_P0_1_CrossProtocolStream400DoesNotRetry(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Two keys in the "go" group — failover must NOT happen for 400.
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key-a", Group: "go", Label: "a", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key a: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key-b", Group: "go", Label: "b", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key b: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key-a", "go", "a")
+	_ = mustSeedKey(t, "upstream-key-b", "go", "b")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -4525,16 +4251,8 @@ func TestR2_P0_1_CrossProtocolStream404DoesNotRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key-a", Group: "go", Label: "a", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key a: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key-b", Group: "go", Label: "b", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key b: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key-a", "go", "a")
+	_ = mustSeedKey(t, "upstream-key-b", "go", "b")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -4608,11 +4326,7 @@ func TestR2_P0_2_InvalidFirstEventDoesNotCommit200(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Single key — no failover target, so the client gets 502.
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -4695,11 +4409,7 @@ func TestR2_P0_2_ValidFirstEventCommits200(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -4831,11 +4541,7 @@ func TestR2_P0_3_DecoderErrorNoSuccessTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	_ = mustSeedKey(t, "upstream-key", "go", "test")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -5165,15 +4871,8 @@ func TestR3_P0_4_HTTP408DoesNotEnterSSE(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Two keys in the "go" group -- failover must NOT happen for 408.
-	keyA := store.Key{Value: "upstream-key-a", Group: "go", Label: "a", Enabled: true, Weight: 1}
-	if err := store.DB().Create(&keyA).Error; err != nil {
-		t.Fatalf("create key a: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key-b", Group: "go", Label: "b", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key b: %v", err)
-	}
+	keyA := *mustSeedKey(t, "upstream-key-a", "go", "a")
+	_ = mustSeedKey(t, "upstream-key-b", "go", "b")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -5211,10 +4910,7 @@ func TestR3_P0_4_HTTP408DoesNotEnterSSE(t *testing.T) {
 		t.Errorf("response body must NOT be an SSE stream, got: %s", bodyStr)
 	}
 	// P0-4: 408 must NOT mark the key as failed (no markKeyFailure call).
-	var refreshedKeyA store.Key
-	if err := store.DB().First(&refreshedKeyA, keyA.ID).Error; err != nil {
-		t.Fatalf("reload key a: %v", err)
-	}
+	refreshedKeyA := mustReloadKey(t, keyA.ID)
 	if refreshedKeyA.FailCount != 0 {
 		t.Errorf("key a FailCount = %d, want 0 (408 must not mark key as failed)", refreshedKeyA.FailCount)
 	}
@@ -5257,15 +4953,8 @@ func TestR3_P0_4_HTTP410DoesNotEnterSSE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	keyA := store.Key{Value: "upstream-key-a", Group: "go", Label: "a", Enabled: true, Weight: 1}
-	if err := store.DB().Create(&keyA).Error; err != nil {
-		t.Fatalf("create key a: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "upstream-key-b", Group: "go", Label: "b", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create key b: %v", err)
-	}
+	keyA := *mustSeedKey(t, "upstream-key-a", "go", "a")
+	_ = mustSeedKey(t, "upstream-key-b", "go", "b")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -5300,10 +4989,7 @@ func TestR3_P0_4_HTTP410DoesNotEnterSSE(t *testing.T) {
 		t.Errorf("response body must NOT be an SSE stream, got: %s", bodyStr)
 	}
 	// P0-4: 410 must NOT mark the key as failed.
-	var refreshedKeyA store.Key
-	if err := store.DB().First(&refreshedKeyA, keyA.ID).Error; err != nil {
-		t.Fatalf("reload key a: %v", err)
-	}
+	refreshedKeyA := mustReloadKey(t, keyA.ID)
 	if refreshedKeyA.FailCount != 0 {
 		t.Errorf("key a FailCount = %d, want 0 (410 must not mark key as failed)", refreshedKeyA.FailCount)
 	}
@@ -5370,10 +5056,7 @@ func TestR3_P0_3_CommitBeforeStagingWrite(t *testing.T) {
 	}
 	// Single key -- MarkSuccess must reset its (zero) fail count and leave
 	// cooldown nil. A failure here would set FailCount > 0 / CooldownUntil.
-	key := store.Key{Value: "upstream-key", Group: "go", Label: "test", Enabled: true, Weight: 1}
-	if err := store.DB().Create(&key).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	key := *mustSeedKey(t, "upstream-key", "go", "test")
 
 	proxySrv := httptest.NewServer(NewRouter(pool.NewPicker()))
 	defer proxySrv.Close()
@@ -5408,10 +5091,7 @@ func TestR3_P0_3_CommitBeforeStagingWrite(t *testing.T) {
 
 	// P0-3 success path: MarkSuccess must have been called -- FailCount is 0
 	// and CooldownUntil is nil (key is healthy, not in cooldown).
-	var refreshed store.Key
-	if err := store.DB().First(&refreshed, key.ID).Error; err != nil {
-		t.Fatalf("reload key: %v", err)
-	}
+	refreshed := mustReloadKey(t, key.ID)
 	if refreshed.FailCount != 0 {
 		t.Errorf("key FailCount = %d, want 0 (MarkSuccess must reset fail count on a successful stream)", refreshed.FailCount)
 	}
@@ -5494,16 +5174,7 @@ func TestR4_G1_OllamaUsesPreResolvedGroup(t *testing.T) {
 	// ONLY a "premium" pool key exists. There is NO "ollama" pool key. If
 	// Ollama re-resolved the group to "ollama", PickAttempts("ollama") would
 	// fail and the request would failover to Go.
-	premiumKey := &store.Key{
-		Value:   "premium-ollama-key",
-		Group:   "premium",
-		Label:   "premium-test",
-		Enabled: true,
-		Weight:  1,
-	}
-	if err := store.DB().Create(premiumKey).Error; err != nil {
-		t.Fatalf("create premium key: %v", err)
-	}
+	premiumKey := mustSeedKey(t, "premium-ollama-key", "premium", "premium-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -5535,10 +5206,7 @@ func TestR4_G1_OllamaUsesPreResolvedGroup(t *testing.T) {
 
 	// Cross-check via the usage log: the recorded KeyID must be the premium
 	// key's ID and the recorded group must be "premium".
-	var logRow store.UsageLog
-	if err := store.DB().First(&logRow).Error; err != nil {
-		t.Fatalf("load usage log: %v", err)
-	}
+	logRow := mustFirstUsageLog(t)
 	if logRow.KeyID != premiumKey.ID {
 		t.Fatalf("usage log KeyID = %d, want %d (premium key)", logRow.KeyID, premiumKey.ID)
 	}
@@ -5605,11 +5273,7 @@ func TestR5_P1_1_RouteGroupNotMutated(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Only premium-ollama group has a key — no "go" group key.
-	if err := store.DB().Create(&store.Key{
-		Value: "premium-ollama-key", Group: "premium-ollama", Label: "ollama-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "premium-ollama-key", "premium-ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -5676,16 +5340,8 @@ func TestR5_P1_3_HTTP408TriggersUpstreamFailover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "ollama-key", Group: "ollama", Label: "ollama-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
@@ -5770,16 +5426,8 @@ func TestR6_P0_2_ResponseFailedTriggersFailover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	if err := store.DB().Create(&store.Key{
-		Value: "ollama-key", Group: "ollama", Label: "ollama-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create ollama key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	_ = mustSeedKey(t, "ollama-key", "ollama", "ollama-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
@@ -5809,9 +5457,8 @@ func TestR6_P0_2_ResponseFailedTriggersFailover(t *testing.T) {
 	}
 
 	// Go key should have its FailCount incremented; Ollama key should be clean
-	var goKey, ollamaKey store.Key
-	store.DB().Where("value = ?", "go-key").First(&goKey)
-	store.DB().Where("value = ?", "ollama-key").First(&ollamaKey)
+	goKey := mustFindKeyByValue(t, "go-key")
+	ollamaKey := mustFindKeyByValue(t, "ollama-key")
 	if goKey.FailCount == 0 {
 		t.Errorf("R6 P0-2 FAIL: go-key FailCount = 0, want > 0 (key should be marked as failed)")
 	}
@@ -5868,11 +5515,7 @@ func TestR8_P0_2_DeltaThenFailedNoMarkSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
@@ -5889,15 +5532,13 @@ func TestR8_P0_2_DeltaThenFailedNoMarkSuccess(t *testing.T) {
 	}
 
 	// Key FailCount must be > 0 (NOT MarkSuccess)
-	var goKey store.Key
-	store.DB().Where("value = ?", "go-key").First(&goKey)
+	goKey := mustFindKeyByValue(t, "go-key")
 	if goKey.FailCount == 0 {
 		t.Errorf("R8 FAIL: go-key FailCount = 0, want > 0 (MarkSuccess should NOT have been called for response.failed)")
 	}
 
 	// Usage log must record an error
-	var logs []store.UsageLog
-	store.DB().Find(&logs)
+	logs := mustAllUsageLogs(t)
 	hasError := false
 	for _, l := range logs {
 		if l.Error != "" {
@@ -5952,11 +5593,7 @@ func TestR8_P0_2_DeltaThenEOFNoMarkSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
@@ -5968,8 +5605,7 @@ func TestR8_P0_2_DeltaThenEOFNoMarkSuccess(t *testing.T) {
 	r.ServeHTTP(w, req)
 
 	// Key FailCount must be > 0 (no terminal → not MarkSuccess)
-	var goKey store.Key
-	store.DB().Where("value = ?", "go-key").First(&goKey)
+	goKey := mustFindKeyByValue(t, "go-key")
 	if goKey.FailCount == 0 {
 		t.Errorf("R8 EOF FAIL: go-key FailCount = 0, want > 0 (MarkSuccess should NOT be called without terminal)")
 	}
@@ -6019,12 +5655,8 @@ func TestR8_P0_2_DeltaThenCompletedMarkSuccess(t *testing.T) {
 		t.Fatalf("create token: %v", err)
 	}
 	// Create key with pre-existing FailCount to verify it gets reset
-	if err := store.DB().Create(&store.Key{
-		Value: "go-key", Group: "go", Label: "go-test", Enabled: true, Weight: 1,
-	}).Error; err != nil {
-		t.Fatalf("create go key: %v", err)
-	}
-	store.DB().Model(&store.Key{}).Where("value = ?", "go-key").Update("fail_count", 3)
+	_ = mustSeedKey(t, "go-key", "go", "go-test")
+	store.SetKeyFailure(mustFindKeyByValue(t, "go-key").ID, 3, nil)
 
 	r := NewRouter(pool.NewPicker())
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
@@ -6040,8 +5672,7 @@ func TestR8_P0_2_DeltaThenCompletedMarkSuccess(t *testing.T) {
 	}
 
 	// MarkSuccess should have been called → FailCount reset to 0
-	var goKey store.Key
-	store.DB().Where("value = ?", "go-key").First(&goKey)
+	goKey := mustFindKeyByValue(t, "go-key")
 	if goKey.FailCount != 0 {
 		t.Errorf("R8 FAIL: go-key FailCount = %d, want 0 (MarkSuccess should reset)", goKey.FailCount)
 	}

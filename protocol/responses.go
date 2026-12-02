@@ -9,15 +9,19 @@ import (
 
 // RespRequest is the wire format for POST /v1/responses.
 type RespRequest struct {
-	Model        string          `json:"model"`
-	Input        json.RawMessage `json:"input"` // string | []RespInputItem
-	Stream       bool            `json:"stream,omitempty"`
-	Temperature  *float64        `json:"temperature,omitempty"`
-	MaxTokens    int             `json:"max_output_tokens,omitempty"`
-	Tools        []RespTool      `json:"tools,omitempty"`
-	ToolChoice   json.RawMessage `json:"tool_choice,omitempty"`
-	TopP         *float64        `json:"top_p,omitempty"`
-	Instructions string          `json:"instructions,omitempty"`
+	Model                string          `json:"model"`
+	Input                json.RawMessage `json:"input"` // string | []RespInputItem
+	Stream               bool            `json:"stream,omitempty"`
+	Temperature          *float64        `json:"temperature,omitempty"`
+	MaxTokens            int             `json:"max_output_tokens,omitempty"`
+	Tools                []RespTool      `json:"tools,omitempty"`
+	ToolChoice           json.RawMessage `json:"tool_choice,omitempty"`
+	TopP                 *float64        `json:"top_p,omitempty"`
+	Instructions         string          `json:"instructions,omitempty"`
+	PreviousResponseID   string          `json:"previous_response_id,omitempty"`
+	PromptCacheKey       string          `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention string          `json:"prompt_cache_retention,omitempty"`
+	Reasoning            json.RawMessage `json:"reasoning,omitempty"`
 }
 
 type RespInputItem struct {
@@ -112,12 +116,18 @@ func DecodeResponsesRequest(data []byte) (*IRRequest, error) {
 		return nil, fmt.Errorf("responses: decode request: %w", err)
 	}
 	ir := &IRRequest{
-		Model:       req.Model,
-		Temperature: req.Temperature,
-		MaxTokens:   req.MaxTokens,
-		Stream:      req.Stream,
-		ToolChoice:  req.ToolChoice,
-		TopP:        req.TopP,
+		Model:              req.Model,
+		Temperature:        req.Temperature,
+		MaxTokens:          req.MaxTokens,
+		Stream:             req.Stream,
+		ToolChoice:         req.ToolChoice,
+		TopP:               req.TopP,
+		PreviousResponseID: req.PreviousResponseID,
+		PromptCacheKey:     req.PromptCacheKey,
+		Reasoning:          req.Reasoning,
+	}
+	if req.PromptCacheRetention != "" {
+		ir.Extra = map[string]any{"prompt_cache_retention": req.PromptCacheRetention}
 	}
 	if req.Instructions != "" {
 		ir.System = req.Instructions
@@ -151,12 +161,18 @@ func DecodeResponsesRequest(data []byte) (*IRRequest, error) {
 func EncodeResponsesRequest(ir *IRRequest) ([]byte, error) {
 	tools := cleanIRTools(ir.Tools)
 	req := RespRequest{
-		Model:       ir.Model,
-		Temperature: ir.Temperature,
-		MaxTokens:   ir.MaxTokens,
-		Stream:      ir.Stream,
-		ToolChoice:  normalizeToolChoiceForResponses(ir.ToolChoice, tools),
-		TopP:        ir.TopP,
+		Model:              ir.Model,
+		Temperature:        ir.Temperature,
+		MaxTokens:          ir.MaxTokens,
+		Stream:             ir.Stream,
+		ToolChoice:         normalizeToolChoiceForResponses(ir.ToolChoice, tools),
+		TopP:               ir.TopP,
+		PreviousResponseID: ir.PreviousResponseID,
+		PromptCacheKey:     ir.PromptCacheKey,
+		Reasoning:          ir.Reasoning,
+	}
+	if ret, ok := ir.Extra["prompt_cache_retention"].(string); ok && ret != "" {
+		req.PromptCacheRetention = ret
 	}
 	// Collect system instructions from both ir.System and system-role messages.
 	instructions := ir.System
