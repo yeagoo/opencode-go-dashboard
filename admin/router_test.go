@@ -794,3 +794,49 @@ func TestAdminTokenClearExpiresAt(t *testing.T) {
 		t.Fatalf("expected expires_at cleared cleanly, got %+v err=%v", got, err)
 	}
 }
+
+func TestAdminModelPatchShrinkUpstreamsPrunesTargets(t *testing.T) {
+	setupAdminTestEnv(t)
+	r := gin.New()
+	MountWithPicker(r.Group("/admin"), pool.NewPicker())
+
+	row := store.NewModelRouteRow(config.ModelRoute{
+		ID:        "dual-model",
+		Name:      "Dual Model",
+		Upstream:  config.UpstreamOllama,
+		Upstreams: []config.Upstream{config.UpstreamGo, config.UpstreamOllama},
+		Protocol:  config.ProtocolChat,
+		RealModel: "dual-model",
+		Group:     "ollama",
+		Targets: map[config.Upstream]config.UpstreamTarget{
+			config.UpstreamGo:     {RealModel: "dual-model", Protocol: config.ProtocolChat, Group: "go"},
+			config.UpstreamOllama: {RealModel: "dual-model", Protocol: config.ProtocolChat, Group: "ollama"},
+		},
+		Status: config.ModelStatusPtr(config.ModelStatusEnabled),
+	})
+	if err := store.SaveModelRoute(&row); err != nil {
+		t.Fatalf("seed dual-model: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPatch, "/admin/models/dual-model", bytes.NewBufferString(`{"upstreams":["go"]}`))
+	req.Header.Set("Authorization", "Bearer "+signedAdminToken(t))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("patch dual-model status=%d body=%s", w.Code, w.Body.String())
+	}
+	got, ok := config.LookupModel("dual-model")
+	if !ok {
+		t.Fatal("dual-model missing from registry")
+	}
+	if err := config.ValidateModelRoute(got); err != nil {
+		t.Fatalf("expected valid route after shrinking upstreams, got: %v", err)
+	}
+	if got.Upstream != config.UpstreamGo || len(got.Upstreams) != 1 || got.Upstreams[0] != config.UpstreamGo {
+		t.Fatalf("expected primary+upstreams switched to go, got upstream=%s upstreams=%v", got.Upstream, got.Upstreams)
+	}
+	if _, hasOllama := got.Targets[config.UpstreamOllama]; hasOllama {
+		t.Fatalf("expected ollama target pruned, got %+v", got.Targets)
+	}
+}

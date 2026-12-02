@@ -330,11 +330,28 @@ func ModelRouteFromRow(r ModelRouteRow) config.ModelRoute {
 	if !config.IsValidUpstream(primary) {
 		primary = ""
 	}
-	if primary == "" && len(upstreams) > 0 {
-		primary = upstreams[0]
+	if len(upstreams) > 0 {
+		foundPrimary := false
+		for _, u := range upstreams {
+			if u == primary {
+				foundPrimary = true
+				break
+			}
+		}
+		if !foundPrimary {
+			primary = upstreams[0]
+		}
 	}
 	if primary == "" {
 		primary = config.UpstreamGo
+	}
+
+	allowedTargets := map[config.Upstream]bool{primary: true}
+	if len(upstreams) > 0 {
+		allowedTargets = make(map[config.Upstream]bool, len(upstreams))
+		for _, u := range upstreams {
+			allowedTargets[u] = true
+		}
 	}
 
 	var targets map[config.Upstream]config.UpstreamTarget
@@ -342,7 +359,7 @@ func ModelRouteFromRow(r ModelRouteRow) config.ModelRoute {
 		_ = json.Unmarshal([]byte(raw), &targets)
 	}
 	for ch := range targets {
-		if !config.IsValidUpstream(ch) {
+		if !config.IsValidUpstream(ch) || !allowedTargets[ch] {
 			delete(targets, ch)
 		}
 	}

@@ -190,6 +190,13 @@ var schemaMigrations = []migration{
 			`DELETE FROM model_routes WHERE primary_channel = 'zen' AND channels_json = '["zen"]' AND is_customized = 0;`,
 		},
 	},
+	{
+		version: 3,
+		name:    "purge_zen_only_routes",
+		stmts: []string{
+			`DELETE FROM model_routes WHERE primary_channel = 'zen' AND channels_json IN ('["zen"]', '[]');`,
+		},
+	},
 }
 
 func runMigrations(db *sql.DB) error {

@@ -285,3 +285,52 @@ func TestDurableCriticalUsagePersistenceAndRetry(t *testing.T) {
 		t.Fatalf("expected CheckReady to fail after >=3 consecutive persist failures")
 	}
 }
+
+func TestModelRouteFromRowPrunesStaleTargetsAndMigrationV3PurgesZenOnly(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "migrate-v3.db")
+	config.ResetForTest(&config.Config{
+		DBPath:        dbPath,
+		AdminPassword: "strong-test-password",
+		JWTSecret:     "0123456789abcdef0123456789abcdef",
+	})
+	defer config.ResetForTest(nil)
+
+	if err := Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = Close() }()
+
+	// Simulate an upgraded DB where migration v2 left customized status=0 zen-only rows behind.
+	now := time.Now().UTC()
+	if _, err := getWriteDB().Exec(`DELETE FROM schema_migrations WHERE version = 3`); err != nil {
+		t.Fatalf("reset v3 migration marker: %v", err)
+	}
+	if _, err := getWriteDB().Exec(`
+		INSERT INTO model_routes (id, name, model_type, primary_channel, channels_json, targets_json, status, is_customized, customized_fields_json, created_at, updated_at)
+		VALUES
+		('bge-m3', 'BGE M3', 'embedding', 'zen', '["zen"]', '{"zen":{"real_model":"bge-m3","protocol":"embeddings","group":"zen"}}', 0, 1, '["status"]', ?, ?),
+		('deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'chat', 'go', '["go"]', '{"go":{"real_model":"deepseek-v4.1-flash","protocol":"chat","group":"go"},"ollama":{"real_model":"deepseek-v4.1-flash","protocol":"chat","group":"ollama"}}', 1, 1, '["upstreams"]', ?, ?)
+	`, now, now, now, now); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+
+	if err := runMigrations(getWriteDB()); err != nil {
+		t.Fatalf("runMigrations: %v", err)
+	}
+
+	if _, err := GetModelRouteByID("bge-m3"); err != ErrNotFound {
+		t.Fatalf("expected zen-only route bge-m3 purged by v3 migration, got err=%v", err)
+	}
+	row, err := GetModelRouteByID("deepseek-v4.1-flash")
+	if err != nil {
+		t.Fatalf("get deepseek-v4.1-flash: %v", err)
+	}
+	route := ModelRouteFromRow(*row)
+	if err := config.ValidateModelRoute(route); err != nil {
+		t.Fatalf("expected ModelRouteFromRow to produce valid route without stale ollama group, got: %v", err)
+	}
+	if _, hasOllama := route.Targets[config.UpstreamOllama]; hasOllama {
+		t.Fatalf("expected stale ollama target pruned on load, got %+v", route.Targets)
+	}
+}

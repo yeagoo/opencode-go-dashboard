@@ -650,9 +650,34 @@ func buildRouteFromAggregated(agg *aggregatedModel, existingRow store.ModelRoute
 		route.Tags = config.NormalizeModelTags(agg.Tags)
 	}
 
-	// Merge targets while respecting admin overrides on specific channel target fields.
-	mergedTargets := make(map[config.Upstream]config.UpstreamTarget, len(agg.Targets))
+	if !existed || !config.IsModelFieldCustomized(route, "upstreams") {
+		route.Upstreams = orderChannelsByPriority(agg.Channels)
+	}
+	if !existed || !config.IsModelFieldCustomized(route, "upstream") || !containsUpstream(route.Upstreams, route.Upstream) {
+		if len(route.Upstreams) > 0 {
+			route.Upstream = route.Upstreams[0]
+		}
+	}
+
+	allowedChannels := make(map[config.Upstream]bool, len(route.Upstreams)+1)
+	for _, ch := range route.Upstreams {
+		allowedChannels[ch] = true
+	}
+	if len(allowedChannels) == 0 && route.Upstream != "" {
+		allowedChannels[route.Upstream] = true
+	}
+	for ch := range route.UpstreamGroups {
+		if !allowedChannels[ch] {
+			delete(route.UpstreamGroups, ch)
+		}
+	}
+
+	// Merge targets while respecting admin overrides on channel selection and per-channel fields.
+	mergedTargets := make(map[config.Upstream]config.UpstreamTarget, len(allowedChannels))
 	for ch, tgt := range agg.Targets {
+		if !allowedChannels[ch] {
+			continue
+		}
 		if existed && route.Targets != nil {
 			if prev, ok := route.Targets[ch]; ok {
 				if config.IsModelFieldCustomized(route, "targets") {
@@ -675,21 +700,15 @@ func buildRouteFromAggregated(agg *aggregatedModel, existingRow store.ModelRoute
 	}
 	if existed && config.IsModelFieldCustomized(route, "targets") {
 		for ch, prev := range route.Targets {
+			if !allowedChannels[ch] {
+				continue
+			}
 			if _, ok := mergedTargets[ch]; !ok {
 				mergedTargets[ch] = prev
 			}
 		}
 	}
 	route.Targets = mergedTargets
-
-	if !existed || !config.IsModelFieldCustomized(route, "upstreams") {
-		route.Upstreams = orderChannelsByPriority(agg.Channels)
-	}
-	if !existed || !config.IsModelFieldCustomized(route, "upstream") {
-		if len(route.Upstreams) > 0 {
-			route.Upstream = route.Upstreams[0]
-		}
-	}
 	if primaryTgt, ok := route.Targets[route.Upstream]; ok {
 		if !existed || !config.IsModelFieldCustomized(route, "protocol") {
 			route.Protocol = primaryTgt.Protocol

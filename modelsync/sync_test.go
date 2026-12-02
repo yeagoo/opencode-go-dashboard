@@ -158,3 +158,49 @@ func TestSyncPartialSourceFailureDoesNotWipeRoutes(t *testing.T) {
 		t.Fatalf("expected ollama-m2 preserved enabled during ollama failure: ok=%v %+v", ok, m2)
 	}
 }
+
+func TestSyncRespectsCustomizedSingleUpstreamWithoutStaleTargetLeak(t *testing.T) {
+	setupModelSyncTest(t)
+
+	goSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","type":"chat","recommended_api":"chat-completions","api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1"}}}]}`))
+	}))
+	defer goSrv.Close()
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[{"name":"deepseek-v4.1-flash"}]}`))
+	}))
+	defer ollamaSrv.Close()
+
+	// Seed customized single-channel route that still had stale ollama target persisted.
+	seed := store.ModelRouteRow{
+		ID:                   "deepseek-v4.1-flash",
+		Name:                 "deepseek-v4.1-flash",
+		ModelType:            "chat",
+		PrimaryChannel:       "go",
+		ChannelsJSON:         `["go"]`,
+		TargetsJSON:          `{"go":{"real_model":"deepseek-v4.1-flash","protocol":"chat","group":"go"},"ollama":{"real_model":"deepseek-v4.1-flash","protocol":"chat","group":"ollama"}}`,
+		Status:               config.ModelStatusEnabled,
+		IsCustomized:         true,
+		CustomizedFieldsJSON: `["name","upstreams"]`,
+	}
+	if err := store.SaveModelRoute(&seed); err != nil {
+		t.Fatalf("seed route: %v", err)
+	}
+
+	if _, err := Sync(context.Background(), Options{GoModelsURL: goSrv.URL, OllamaModelsURL: ollamaSrv.URL}); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	got, ok := config.LookupModel("deepseek-v4.1-flash")
+	if !ok {
+		t.Fatal("missing deepseek-v4.1-flash after sync")
+	}
+	if err := config.ValidateModelRoute(got); err != nil {
+		t.Fatalf("expected valid route after sync, got: %v", err)
+	}
+	if len(got.Upstreams) != 1 || got.Upstreams[0] != config.UpstreamGo {
+		t.Fatalf("expected customized upstreams [go] preserved, got %+v", got.Upstreams)
+	}
+	if _, hasOllama := got.Targets[config.UpstreamOllama]; hasOllama {
+		t.Fatalf("expected stale ollama target pruned, got %+v", got.Targets)
+	}
+}

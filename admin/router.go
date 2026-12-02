@@ -702,6 +702,67 @@ func rebuildModels(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
+// applyModelUpstreamMutations validates and applies upstream, group, and target overrides to route.
+func applyModelUpstreamMutations(
+	route *config.ModelRoute,
+	hasExplicitPrimary bool,
+	upstreams *[]config.Upstream,
+	upstreamGroups *map[config.Upstream]string,
+	targets *map[config.Upstream]config.UpstreamTarget,
+) ([]string, error) {
+	var changed []string
+	if upstreams != nil {
+		normalized, err := config.ValidateAndNormalizeUpstreams(*upstreams, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !containsUpstream(normalized, route.Upstream) {
+			if hasExplicitPrimary {
+				return nil, fmt.Errorf("upstream %q must be included in upstreams", route.Upstream)
+			}
+			route.Upstream = normalized[0]
+		}
+		route.Upstreams = normalized
+		if targets == nil {
+			for ch := range route.Targets {
+				if !containsUpstream(normalized, ch) {
+					delete(route.Targets, ch)
+				}
+			}
+		}
+		if upstreamGroups == nil {
+			for ch := range route.UpstreamGroups {
+				if !containsUpstream(normalized, ch) {
+					delete(route.UpstreamGroups, ch)
+				}
+			}
+		}
+		changed = append(changed, "upstreams")
+	}
+	if upstreamGroups != nil {
+		if _, err := config.ValidateAndNormalizeUpstreams(route.Upstreams, *upstreamGroups); err != nil {
+			return nil, err
+		}
+		for k := range *upstreamGroups {
+			if !containsUpstream(route.Upstreams, k) {
+				return nil, fmt.Errorf("upstream_groups key %q must appear in upstreams", k)
+			}
+		}
+		route.UpstreamGroups = *upstreamGroups
+		changed = append(changed, "upstream_groups")
+	}
+	if targets != nil {
+		for k := range *targets {
+			if !containsUpstream(route.Upstreams, k) {
+				return nil, fmt.Errorf("targets key %q must appear in upstreams", k)
+			}
+		}
+		route.Targets = *targets
+		changed = append(changed, "targets")
+	}
+	return changed, nil
+}
+
 func upsertModel(c *gin.Context) {
 	var body struct {
 		ID             string                                     `json:"id"`
@@ -740,53 +801,23 @@ func upsertModel(c *gin.Context) {
 		body.Group = string(u)
 	}
 	route := config.ModelRoute{
-		ID:       body.ID,
-		Upstream: u,
-		Protocol: *body.Protocol,
-		Group:    body.Group,
-		Status:   config.ModelStatusPtr(config.ModelStatusEnabled),
+		ID:        body.ID,
+		Upstream:  u,
+		Upstreams: []config.Upstream{u},
+		Protocol:  *body.Protocol,
+		Group:     body.Group,
+		Status:    config.ModelStatusPtr(config.ModelStatusEnabled),
 	}
 	changed := []string{"protocol", "group"}
 	if body.Upstream != nil {
 		changed = append(changed, "upstream")
 	}
-	if body.Upstreams != nil {
-		normalized, err := config.ValidateAndNormalizeUpstreams(*body.Upstreams, nil)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		if body.Upstream != nil && !containsUpstream(normalized, *body.Upstream) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream %q must be included in upstreams", *body.Upstream)})
-			return
-		}
-		route.Upstreams = normalized
-		changed = append(changed, "upstreams")
+	upstreamChanged, err := applyModelUpstreamMutations(&route, body.Upstream != nil, body.Upstreams, body.UpstreamGroups, body.Targets)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
-	if body.UpstreamGroups != nil {
-		if _, err := config.ValidateAndNormalizeUpstreams(route.Upstreams, *body.UpstreamGroups); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		for k := range *body.UpstreamGroups {
-			if !containsUpstream(route.Upstreams, k) {
-				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream_groups key %q must appear in upstreams", k)})
-				return
-			}
-		}
-		route.UpstreamGroups = *body.UpstreamGroups
-		changed = append(changed, "upstream_groups")
-	}
-	if body.Targets != nil {
-		for k := range *body.Targets {
-			if !containsUpstream(route.Upstreams, k) {
-				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("targets key %q must appear in upstreams", k)})
-				return
-			}
-		}
-		route.Targets = *body.Targets
-		changed = append(changed, "targets")
-	}
+	changed = append(changed, upstreamChanged...)
 	if body.Name != nil {
 		route.Name = strings.TrimSpace(*body.Name)
 		changed = append(changed, "name")
@@ -872,43 +903,12 @@ func updateModel(c *gin.Context) {
 		route.Upstream = *body.Upstream
 		changed = append(changed, "upstream")
 	}
-	if body.Upstreams != nil {
-		normalized, err := config.ValidateAndNormalizeUpstreams(*body.Upstreams, nil)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		if body.Upstream != nil && !containsUpstream(normalized, *body.Upstream) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream %q must be included in upstreams", *body.Upstream)})
-			return
-		}
-		route.Upstreams = normalized
-		changed = append(changed, "upstreams")
+	upstreamChanged, err := applyModelUpstreamMutations(&route, body.Upstream != nil, body.Upstreams, body.UpstreamGroups, body.Targets)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
-	if body.UpstreamGroups != nil {
-		if _, err := config.ValidateAndNormalizeUpstreams(route.Upstreams, *body.UpstreamGroups); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		for k := range *body.UpstreamGroups {
-			if !containsUpstream(route.Upstreams, k) {
-				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("upstream_groups key %q must appear in upstreams", k)})
-				return
-			}
-		}
-		route.UpstreamGroups = *body.UpstreamGroups
-		changed = append(changed, "upstream_groups")
-	}
-	if body.Targets != nil {
-		for k := range *body.Targets {
-			if !containsUpstream(route.Upstreams, k) {
-				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("targets key %q must appear in upstreams", k)})
-				return
-			}
-		}
-		route.Targets = *body.Targets
-		changed = append(changed, "targets")
-	}
+	changed = append(changed, upstreamChanged...)
 	if body.Protocol != nil {
 		route.Protocol = *body.Protocol
 		changed = append(changed, "protocol")
