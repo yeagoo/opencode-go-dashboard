@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/yeagoo/opencode-go-dashboard/internal/netguard"
+	"github.com/yeagoo/opencode-go-dashboard/internal/security"
 )
 
 // Config holds all runtime configuration loaded from environment / defaults.
@@ -35,6 +36,8 @@ type Config struct {
 
 	// SSRF, trusted proxies & outbound transport policy
 	TrustedProxies            string
+	CFAccessTeamDomain        string
+	CFAccessAUD               string
 	AllowedUpstreamHosts      string
 	AllowPrivateUpstreamHosts string
 	AllowInsecureUpstreamHTTP bool
@@ -87,6 +90,8 @@ func Load() *Config {
 		GroupMultipliers:          envStr("GROUP_MULTIPLIERS", ""),
 		PassthroughMode:           envStr("PASSTHROUGH_MODE", "disabled"),
 		TrustedProxies:            envStr("TRUSTED_PROXIES", ""),
+		CFAccessTeamDomain:        envStr("CF_ACCESS_TEAM_DOMAIN", ""),
+		CFAccessAUD:               envStr("CF_ACCESS_AUD", ""),
 		AllowedUpstreamHosts:      envStr("ALLOWED_UPSTREAM_HOSTS", ""),
 		AllowPrivateUpstreamHosts: envStr("ALLOW_PRIVATE_UPSTREAM_HOSTS", ""),
 		AllowInsecureUpstreamHTTP: envBool("ALLOW_INSECURE_UPSTREAM_HTTP", false),
@@ -149,6 +154,16 @@ func ValidateSecurity() error {
 	if len(jwt) < 32 {
 		return fmt.Errorf("insecure configuration: JWT_SECRET must be at least 32 bytes (current: %d)", len(jwt))
 	}
+	teamRaw := strings.TrimSpace(c.CFAccessTeamDomain)
+	auds := c.CFAccessAudiences()
+	if (teamRaw == "") != (len(auds) == 0) {
+		return fmt.Errorf("insecure configuration: CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD must both be set when enabling Cloudflare Access")
+	}
+	if teamRaw != "" {
+		if _, err := security.NormalizeCloudflareTeamDomain(teamRaw); err != nil {
+			return fmt.Errorf("insecure configuration: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -182,6 +197,30 @@ func (c *Config) TrustedProxyList() []string {
 		return nil
 	}
 	return splitCSV(c.TrustedProxies)
+}
+
+// CFAccessEnabled reports whether Cloudflare Access JWT verification is configured for /admin.
+func (c *Config) CFAccessEnabled() bool {
+	if c == nil {
+		return false
+	}
+	return strings.TrimSpace(c.CFAccessTeamDomain) != "" && len(c.CFAccessAudiences()) > 0
+}
+
+// CFAccessAudiences returns the configured Cloudflare Access AUD tags.
+func (c *Config) CFAccessAudiences() []string {
+	if c == nil {
+		return nil
+	}
+	return splitCSV(c.CFAccessAUD)
+}
+
+// NormalizedCFAccessTeamDomain returns the canonical https://<team> issuer origin.
+func (c *Config) NormalizedCFAccessTeamDomain() (string, error) {
+	if c == nil {
+		return "", nil
+	}
+	return security.NormalizeCloudflareTeamDomain(c.CFAccessTeamDomain)
 }
 
 // DSN returns a modernc.org/sqlite compatible file DSN with WAL, NORMAL sync, busy timeout, and FK enabled.

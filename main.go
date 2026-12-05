@@ -90,21 +90,22 @@ func main() {
 	picker := pool.NewPicker()
 	admin.StartQuotaSyncBackground(bgCtx, picker)
 	root := api.NewRouter(picker)
-	admin.MountWithPicker(root.Group("/admin"), picker)
-
-	root.GET("/admin", gin.WrapH(web.AdminHandler()))
-	root.NoRoute(func(c *gin.Context) {
-		if strings.HasPrefix(c.Request.URL.Path, "/admin") {
-			web.AdminHandler().ServeHTTP(c.Writer, c.Request)
-			return
-		}
-		c.Writer.WriteHeader(http.StatusNotFound)
-	})
+	cfGuard, err := admin.NewCFAccessMiddleware()
+	if err != nil {
+		log.Fatalf("cloudflare access init failed: %v", err)
+	}
+	admin.MountAdminApp(root, picker, web.AdminHandler(), cfGuard)
 
 	addr := ":" + cfg.Port
 	log.Printf("opencode-go-dashboard listening on %s", addr)
 	log.Printf("  go base url        : %s", cfg.GoBaseURL)
 	log.Printf("  ollama base url    : %s", cfg.OllamaBaseURL)
+	if cfg.CFAccessEnabled() {
+		team, _ := cfg.NormalizedCFAccessTeamDomain()
+		log.Printf("  cf access guard    : enabled (%s, %d aud)", team, len(cfg.CFAccessAudiences()))
+	} else {
+		log.Printf("  cf access guard    : disabled")
+	}
 	log.Printf("  models             : %d registered", len(config.AllModels()))
 	log.Printf("  mappings           : %d configured", len(config.AllModelMappings()))
 

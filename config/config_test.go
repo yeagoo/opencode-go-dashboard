@@ -28,6 +28,45 @@ func TestValidateSecurity(t *testing.T) {
 	if err := ValidateSecurity(); err != nil {
 		t.Fatalf("expected valid security config accepted: %v", err)
 	}
+
+	// Half-configured Cloudflare Access must fail startup.
+	ResetForTest(&Config{
+		AdminPassword:      "strong-password-123",
+		JWTSecret:          "0123456789abcdef0123456789abcdef",
+		CFAccessTeamDomain: "example-team.cloudflareaccess.com",
+	})
+	if err := ValidateSecurity(); err == nil {
+		t.Fatalf("expected CF_ACCESS_TEAM_DOMAIN without CF_ACCESS_AUD rejected")
+	}
+
+	ResetForTest(&Config{
+		AdminPassword: "strong-password-123",
+		JWTSecret:     "0123456789abcdef0123456789abcdef",
+		CFAccessAUD:   "test-aud-tag-0123456789abcdef",
+	})
+	if err := ValidateSecurity(); err == nil {
+		t.Fatalf("expected CF_ACCESS_AUD without CF_ACCESS_TEAM_DOMAIN rejected")
+	}
+
+	ResetForTest(&Config{
+		AdminPassword:      "strong-password-123",
+		JWTSecret:          "0123456789abcdef0123456789abcdef",
+		CFAccessTeamDomain: "http://example-team.cloudflareaccess.com",
+		CFAccessAUD:        "test-aud-tag-0123456789abcdef",
+	})
+	if err := ValidateSecurity(); err == nil {
+		t.Fatalf("expected non-https CF_ACCESS_TEAM_DOMAIN rejected")
+	}
+
+	ResetForTest(&Config{
+		AdminPassword:      "strong-password-123",
+		JWTSecret:          "0123456789abcdef0123456789abcdef",
+		CFAccessTeamDomain: "example-team.cloudflareaccess.com",
+		CFAccessAUD:        "test-aud-tag-0123456789abcdef",
+	})
+	if err := ValidateSecurity(); err != nil {
+		t.Fatalf("expected valid Cloudflare Access config accepted: %v", err)
+	}
 }
 
 func TestNetguardPolicyIntegration(t *testing.T) {
