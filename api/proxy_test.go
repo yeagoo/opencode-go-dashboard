@@ -135,23 +135,197 @@ func TestUpstreamAuthInjectionReplacesClientAuth(t *testing.T) {
 	src.Set("Authorization", "Bearer gateway-token")
 	src.Set("X-Api-Key", "gateway-x-api-key")
 	src.Set("Api-Key", "gateway-api-key")
+	src.Set("X-Goog-Api-Key", "gateway-goog-key")
 	src.Set("Content-Type", "application/json")
+
+	// Chat on Go -> Authorization: Bearer only
+	dstChat := http.Header{}
+	copyForwardHeaders(dstChat, src)
+	injectUpstreamAuth(dstChat, config.UpstreamGo, config.ProtocolChat, "upstream-key")
+	if got, want := dstChat.Get("Authorization"), "Bearer upstream-key"; got != want {
+		t.Fatalf("Chat Authorization = %q, want %q", got, want)
+	}
+	if got := dstChat.Get("X-Api-Key"); got != "" {
+		t.Fatalf("Chat should not send X-Api-Key, got %q", got)
+	}
+	if got := dstChat.Get("X-Goog-Api-Key"); got != "" {
+		t.Fatalf("Chat should not send X-Goog-Api-Key, got %q", got)
+	}
+	if got := dstChat.Get("Api-Key"); got != "" {
+		t.Fatalf("Api-Key should not be forwarded, got %q", got)
+	}
+	if got, want := dstChat.Get("Content-Type"), "application/json"; got != want {
+		t.Fatalf("Content-Type = %q, want %q", got, want)
+	}
+
+	// Messages on Go -> x-api-key only
+	dstMsg := http.Header{}
+	copyForwardHeaders(dstMsg, src)
+	injectUpstreamAuth(dstMsg, config.UpstreamGo, config.ProtocolMessages, "upstream-key")
+	if got, want := dstMsg.Get("x-api-key"), "upstream-key"; got != want {
+		t.Fatalf("Messages x-api-key = %q, want %q", got, want)
+	}
+	if got := dstMsg.Get("Authorization"); got != "" {
+		t.Fatalf("Messages on Go should not send Authorization, got %q", got)
+	}
+
+	// Gemini GenerateContent on Go -> x-goog-api-key only
+	dstGem := http.Header{}
+	copyForwardHeaders(dstGem, src)
+	injectUpstreamAuth(dstGem, config.UpstreamGo, config.ProtocolGenerateContent, "upstream-key")
+	if got, want := dstGem.Get("x-goog-api-key"), "upstream-key"; got != want {
+		t.Fatalf("Gemini x-goog-api-key = %q, want %q", got, want)
+	}
+	if got := dstGem.Get("Authorization"); got != "" {
+		t.Fatalf("Gemini on Go should not send Authorization, got %q", got)
+	}
+
+	// Messages on Ollama -> Authorization: Bearer only
+	dstOllama := http.Header{}
+	copyForwardHeaders(dstOllama, src)
+	injectUpstreamAuth(dstOllama, config.UpstreamOllama, config.ProtocolMessages, "ollama-key")
+	if got, want := dstOllama.Get("Authorization"), "Bearer ollama-key"; got != want {
+		t.Fatalf("Ollama Messages Authorization = %q, want %q", got, want)
+	}
+	if got := dstOllama.Get("x-api-key"); got != "" {
+		t.Fatalf("Ollama Messages should not send x-api-key, got %q", got)
+	}
+}
+
+func TestCopyHeadersStripsConnectionNominatedAndOriginReferer(t *testing.T) {
+	src := http.Header{}
+	src.Add("Connection", "keep-alive, X-Custom-Hop")
+	src.Add("Connection", "X-Second-Hop")
+	src.Set("X-Custom-Hop", "drop-me")
+	src.Set("X-Second-Hop", "drop-me-too")
+	src.Set("Origin", "https://admin.example.com")
+	src.Set("Referer", "https://admin.example.com/playground")
+	src.Set("X-Safe-Header", "keep-me")
 
 	dst := http.Header{}
 	copyForwardHeaders(dst, src)
-	injectUpstreamAuth(dst, "upstream-key")
+	for _, stripped := range []string{"Connection", "X-Custom-Hop", "X-Second-Hop", "Origin", "Referer"} {
+		if got := dst.Get(stripped); got != "" {
+			t.Fatalf("copyForwardHeaders leaked %s=%q", stripped, got)
+		}
+	}
+	if got := dst.Get("X-Safe-Header"); got != "keep-me" {
+		t.Fatalf("copyForwardHeaders dropped X-Safe-Header, got %q", got)
+	}
 
-	if got, want := dst.Get("Authorization"), "Bearer upstream-key"; got != want {
-		t.Fatalf("Authorization = %q, want %q", got, want)
+	// Response header copy must also strip Connection-nominated hop-by-hop headers.
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	resp := &http.Response{Header: http.Header{}}
+	resp.Header.Set("Connection", "X-Upstream-Hop, keep-alive")
+	resp.Header.Set("X-Upstream-Hop", "secret-hop")
+	resp.Header.Set("X-Request-Id", "req-123")
+	copyResponseHeaders(c, resp)
+	if got := w.Header().Get("X-Upstream-Hop"); got != "" {
+		t.Fatalf("copyResponseHeaders leaked Connection-nominated header: %q", got)
 	}
-	if got, want := dst.Get("X-Api-Key"), "upstream-key"; got != want {
-		t.Fatalf("X-Api-Key = %q, want %q", got, want)
+	if got := w.Header().Get("X-Request-Id"); got != "req-123" {
+		t.Fatalf("copyResponseHeaders dropped X-Request-Id: %q", got)
 	}
-	if got := dst.Get("Api-Key"); got != "" {
-		t.Fatalf("Api-Key should not be forwarded, got %q", got)
+}
+
+func TestApplyGatewayOutboundHeadersMessagesVersionAndNonGoSessionStrip(t *testing.T) {
+	// 1. Cross-protocol Chat -> Messages on Go injects default anthropic-version when missing.
+	src := http.Header{}
+	src.Set("Content-Type", "application/json")
+	dst := http.Header{}
+	applyGatewayOutboundHeaders(dst, src, config.Get(), config.UpstreamGo, config.ProtocolMessages, "sess-1")
+	if got := dst.Get("anthropic-version"); got != "2023-06-01" {
+		t.Fatalf("expected default anthropic-version 2023-06-01, got %q", got)
 	}
-	if got, want := dst.Get("Content-Type"), "application/json"; got != want {
-		t.Fatalf("Content-Type = %q, want %q", got, want)
+	if got := dst.Get("x-opencode-session"); got != "sess-1" {
+		t.Fatalf("expected x-opencode-session sess-1, got %q", got)
+	}
+
+	// 2. Client-supplied anthropic-version is preserved.
+	srcCustom := http.Header{}
+	srcCustom.Set("anthropic-version", "2024-10-22")
+	dstCustom := http.Header{}
+	applyGatewayOutboundHeaders(dstCustom, srcCustom, config.Get(), config.UpstreamGo, config.ProtocolMessages, "sess-1")
+	if got := dstCustom.Get("anthropic-version"); got != "2024-10-22" {
+		t.Fatalf("expected custom anthropic-version preserved, got %q", got)
+	}
+
+	// 3. Non-Go upstream (Ollama) strips client-provided x-opencode-session and never injects one.
+	srcOllama := http.Header{}
+	srcOllama.Set("x-opencode-session", "client-go-session")
+	dstOllama := http.Header{}
+	applyGatewayOutboundHeaders(dstOllama, srcOllama, config.Get(), config.UpstreamOllama, config.ProtocolChat, "client-go-session")
+	if got := dstOllama.Get("x-opencode-session"); got != "" {
+		t.Fatalf("expected x-opencode-session stripped for Ollama, got %q", got)
+	}
+}
+
+func TestReadFirstContentSSEEventLifecycleBounds(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; i < maxResponsesLifecycleEvents+1; i++ {
+		sb.WriteString("event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n")
+	}
+	sb.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")
+
+	_, valid, err := readFirstContentSSEEvent(bufio.NewReader(strings.NewReader(sb.String())), config.ProtocolResponses)
+	if valid || err == nil {
+		t.Fatalf("expected lifecycle cap error, got valid=%v err=%v", valid, err)
+	}
+}
+
+func TestOllamaSameProtocol408PreservesStatusCode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	if err := store.InitForTest("file:ollama_408_preserve?mode=memory&cache=shared"); err != nil {
+		t.Fatalf("init test db: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestTimeout)
+		_, _ = w.Write([]byte(`{"error":{"message":"request timed out"}}`))
+	}))
+	defer ollamaSrv.Close()
+
+	prev := *config.Get()
+	cfg := prev
+	cfg.OllamaBaseURL = ollamaSrv.URL
+	cfg.AllowPrivateUpstreamHosts = "127.0.0.1"
+	cfg.AllowInsecureUpstreamHTTP = true
+	config.ResetForTest(&cfg)
+	defer config.ResetForTest(&prev)
+
+	if _, err := store.CreateKey(store.CreateKeyInput{Channel: "ollama", Value: "ollama-408-key", Weight: 1}); err != nil {
+		t.Fatalf("seed ollama key: %v", err)
+	}
+	_, rawTok, err := store.CreateToken(store.CreateTokenInput{Name: "ollama-408-client"})
+	if err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	config.ReplaceModels([]config.ModelRoute{
+		{
+			ID:        "ollama-408-model",
+			Upstream:  config.UpstreamOllama,
+			Upstreams: []config.Upstream{config.UpstreamOllama},
+			Protocol:  config.ProtocolChat,
+			RealModel: "ollama-408-model",
+			Group:     "ollama",
+			Status:    config.ModelStatusPtr(config.ModelStatusEnabled),
+		},
+	})
+	defer config.ReplaceModels(nil)
+
+	r := NewRouter(pool.NewPicker())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"ollama-408-model","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+rawTok)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusRequestTimeout {
+		t.Fatalf("expected preserved 408 Request Timeout, got %d body=%s", w.Code, w.Body.String())
 	}
 }
 

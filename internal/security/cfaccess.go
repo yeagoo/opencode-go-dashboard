@@ -22,9 +22,10 @@ import (
 const (
 	cfAccessHeaderName        = "Cf-Access-Jwt-Assertion"
 	cfAccessCookieName        = "CF_Authorization"
-	defaultCFAccessCacheTTL   = time.Hour
-	defaultCFAccessRefreshGap = 30 * time.Second
-	defaultCFAccessTimeout    = 10 * time.Second
+	defaultCFAccessCacheTTL    = time.Hour
+	defaultCFAccessRefreshGap  = 30 * time.Second
+	defaultCFAccessMaxStaleAge = 24 * time.Hour
+	defaultCFAccessTimeout     = 10 * time.Second
 	maxCFAccessJWKSBytes      = 1 << 20 // 1 MiB
 	cfAccessClockLeeway       = 30 * time.Second
 )
@@ -43,6 +44,7 @@ type CloudflareAccessConfig struct {
 	HTTPClient      *http.Client
 	CacheTTL        time.Duration
 	RefreshCooldown time.Duration
+	MaxStaleAge     time.Duration
 	Now             func() time.Time
 }
 
@@ -55,12 +57,15 @@ type CloudflareAccessVerifier struct {
 	client          *http.Client
 	cacheTTL        time.Duration
 	refreshCooldown time.Duration
+	maxStaleAge     time.Duration
 	nowFn           func() time.Time
 
-	mu        sync.RWMutex
-	keys      map[string]*rsa.PublicKey
-	expiresAt time.Time
-	lastFetch time.Time
+	mu          sync.RWMutex
+	keys        map[string]*rsa.PublicKey
+	expiresAt   time.Time
+	lastFetch   time.Time
+	lastFailAt  time.Time
+	lastFailErr error
 
 	refreshMu sync.Mutex
 }
@@ -133,6 +138,10 @@ func NewCloudflareAccessVerifier(cfg CloudflareAccessConfig) (*CloudflareAccessV
 	if refreshCooldown <= 0 {
 		refreshCooldown = defaultCFAccessRefreshGap
 	}
+	maxStaleAge := cfg.MaxStaleAge
+	if maxStaleAge <= 0 {
+		maxStaleAge = defaultCFAccessMaxStaleAge
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -145,6 +154,7 @@ func NewCloudflareAccessVerifier(cfg CloudflareAccessConfig) (*CloudflareAccessV
 		client:          client,
 		cacheTTL:        cacheTTL,
 		refreshCooldown: refreshCooldown,
+		maxStaleAge:     maxStaleAge,
 		nowFn:           nowFn,
 		keys:            map[string]*rsa.PublicKey{},
 	}, nil
@@ -253,23 +263,44 @@ func (v *CloudflareAccessVerifier) lookupKey(ctx context.Context, kid string) (*
 	now = v.nowFn()
 	v.mu.RLock()
 	cached = v.keys[kid]
-	fresh = now.Before(v.expiresAt)
+	expiresAt := v.expiresAt
+	fresh = now.Before(expiresAt)
 	lastFetch := v.lastFetch
+	lastFailAt := v.lastFailAt
+	lastFailErr := v.lastFailErr
 	v.mu.RUnlock()
 
 	if cached != nil && fresh {
 		return cached, nil
 	}
 
-	// Rate-limit refreshes triggered by unknown kid values to avoid DoS amplification.
-	if fresh && !lastFetch.IsZero() && now.Sub(lastFetch) < v.refreshCooldown {
+	staleUsable := cached != nil && !expiresAt.IsZero() && now.Before(expiresAt.Add(v.maxStaleAge))
+
+	// Rate-limit refreshes triggered by unknown kid values or ongoing JWKS outages
+	// so every request does not serialize into a blocking HTTP timeout.
+	if fresh {
+		if (!lastFetch.IsZero() && now.Sub(lastFetch) < v.refreshCooldown) ||
+			(!lastFailAt.IsZero() && now.Sub(lastFailAt) < v.refreshCooldown) {
+			return nil, fmt.Errorf("%w: %s", ErrCFAccessUnknownKey, kid)
+		}
+	} else if !lastFailAt.IsZero() && now.Sub(lastFailAt) < v.refreshCooldown {
+		if staleUsable {
+			return cached, nil
+		}
+		if lastFailErr != nil {
+			return nil, lastFailErr
+		}
 		return nil, fmt.Errorf("%w: %s", ErrCFAccessUnknownKey, kid)
 	}
 
 	nextKeys, err := v.fetchJWKS(ctx)
 	if err != nil {
-		// Fall back to previously cached key if TTL expired during a transient certs blip.
-		if cached != nil {
+		v.mu.Lock()
+		v.lastFailAt = now
+		v.lastFailErr = err
+		v.mu.Unlock()
+		// Fall back to previously cached key only within the bounded max stale window.
+		if staleUsable {
 			return cached, nil
 		}
 		return nil, err
@@ -278,6 +309,8 @@ func (v *CloudflareAccessVerifier) lookupKey(ctx context.Context, kid string) (*
 	v.mu.Lock()
 	v.keys = nextKeys
 	v.lastFetch = now
+	v.lastFailAt = time.Time{}
+	v.lastFailErr = nil
 	v.expiresAt = now.Add(v.cacheTTL)
 	pub := v.keys[kid]
 	v.mu.Unlock()

@@ -649,11 +649,19 @@ func TestAdminRefreshAllQuotas(t *testing.T) {
 func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 	setupAdminTestEnv(t)
 
-	var seenGoogKey, seenOpenCodeSession string
+	var (
+		seenChatAuth, seenChatAPIKey, seenChatSession              string
+		seenMsgAuth, seenMsgAPIKey, seenMsgVersion, seenMsgSession string
+		seenGoogAuth, seenGoogKey, seenGoogSession                 string
+		seenOllamaAuth, seenOllamaSession                          string
+	)
 	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/go/v1/chat/completions":
+			seenChatAuth = r.Header.Get("Authorization")
+			seenChatAPIKey = r.Header.Get("x-api-key")
+			seenChatSession = r.Header.Get("x-opencode-session")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{
 				"choices": [{
 					"message": {
@@ -664,9 +672,21 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 				}],
 				"usage": {"prompt_tokens": 5, "completion_tokens": 4}
 			}`))
+		case "/go/v1/messages":
+			seenMsgAuth = r.Header.Get("Authorization")
+			seenMsgAPIKey = r.Header.Get("x-api-key")
+			seenMsgVersion = r.Header.Get("anthropic-version")
+			seenMsgSession = r.Header.Get("x-opencode-session")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"content": [{"type": "text", "text": "msg-ok"}],
+				"usage": {"input_tokens": 4, "output_tokens": 2}
+			}`))
 		case "/go/v1beta/models/gemini-2.5-pro:generateContent":
+			seenGoogAuth = r.Header.Get("Authorization")
 			seenGoogKey = r.Header.Get("x-goog-api-key")
-			seenOpenCodeSession = r.Header.Get("x-opencode-session")
+			seenGoogSession = r.Header.Get("x-opencode-session")
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{
 				"candidates": [{
 					"content": {
@@ -675,6 +695,12 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 				}],
 				"usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2}
 			}`))
+		case "/ollama/v1/chat/completions":
+			seenOllamaAuth = r.Header.Get("Authorization")
+			seenOllamaSession = r.Header.Get("x-opencode-session")
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("upstream plain text failure"))
 		default:
 			t.Fatalf("unexpected upstream path: %s", r.URL.Path)
 		}
@@ -683,11 +709,15 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 
 	cfg := *config.Get()
 	cfg.GoBaseURL = upstreamSrv.URL + "/go"
+	cfg.OllamaBaseURL = upstreamSrv.URL + "/ollama"
 	cfg.AllowPrivateUpstreamHosts = "127.0.0.1"
 	config.ResetForTest(&cfg)
 
 	if _, err := store.CreateKey(store.CreateKeyInput{Channel: "go", Value: "go-secret", Weight: 1}); err != nil {
 		t.Fatalf("create go key: %v", err)
+	}
+	if _, err := store.CreateKey(store.CreateKeyInput{Channel: "ollama", Value: "ollama-secret", Weight: 1}); err != nil {
+		t.Fatalf("create ollama key: %v", err)
 	}
 
 	routes := []config.ModelRoute{
@@ -701,12 +731,30 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 			Status:    config.ModelStatusPtr(config.ModelStatusEnabled),
 		},
 		{
+			ID:        "minimax-m2.5",
+			Upstream:  config.UpstreamGo,
+			Upstreams: []config.Upstream{config.UpstreamGo},
+			Protocol:  config.ProtocolMessages,
+			RealModel: "minimax-m2.5",
+			Group:     "go",
+			Status:    config.ModelStatusPtr(config.ModelStatusEnabled),
+		},
+		{
 			ID:        "gemini-2.5-pro",
 			Upstream:  config.UpstreamGo,
 			Upstreams: []config.Upstream{config.UpstreamGo},
 			Protocol:  config.ProtocolGenerateContent,
 			RealModel: "gemini-2.5-pro",
 			Group:     "go",
+			Status:    config.ModelStatusPtr(config.ModelStatusEnabled),
+		},
+		{
+			ID:        "ollama-plain-err",
+			Upstream:  config.UpstreamOllama,
+			Upstreams: []config.Upstream{config.UpstreamOllama},
+			Protocol:  config.ProtocolChat,
+			RealModel: "ollama-plain-err",
+			Group:     "ollama",
 			Status:    config.ModelStatusPtr(config.ModelStatusEnabled),
 		},
 	}
@@ -733,6 +781,9 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("playground chat status=%d body=%s", w.Code, w.Body.String())
 	}
+	if seenChatAuth != "Bearer go-secret" || seenChatAPIKey != "" || seenChatSession != "admin-playground" {
+		t.Fatalf("unexpected chat headers: auth=%q x-api-key=%q session=%q", seenChatAuth, seenChatAPIKey, seenChatSession)
+	}
 	if !strings.Contains(w.Header().Get("Content-Type"), "application/json") {
 		t.Fatalf("unexpected content-type: %s", w.Header().Get("Content-Type"))
 	}
@@ -747,6 +798,18 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 		t.Fatalf("unexpected chatOut: %+v", chatOut)
 	}
 
+	msgReq := httptest.NewRequest(http.MethodPost, "/admin/playground/chat", bytes.NewBufferString(`{"model":"minimax-m2.5","channel":"go","protocol":"messages","prompt":"hi"}`))
+	msgReq.Header.Set("Authorization", "Bearer "+signedAdminToken(t))
+	msgReq.Header.Set("Content-Type", "application/json")
+	msgW := httptest.NewRecorder()
+	r.ServeHTTP(msgW, msgReq)
+	if msgW.Code != http.StatusOK {
+		t.Fatalf("playground messages status=%d body=%s", msgW.Code, msgW.Body.String())
+	}
+	if seenMsgAuth != "" || seenMsgAPIKey != "go-secret" || seenMsgVersion != "2023-06-01" || seenMsgSession != "admin-playground" {
+		t.Fatalf("unexpected messages headers: auth=%q x-api-key=%q version=%q session=%q", seenMsgAuth, seenMsgAPIKey, seenMsgVersion, seenMsgSession)
+	}
+
 	gemReq := httptest.NewRequest(http.MethodPost, "/admin/playground/chat", bytes.NewBufferString(`{"model":"gemini-2.5-pro","channel":"go","protocol":"generate-content","prompt":"hello"}`))
 	gemReq.Header.Set("Authorization", "Bearer "+signedAdminToken(t))
 	gemReq.Header.Set("Content-Type", "application/json")
@@ -755,8 +818,8 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 	if gemW.Code != http.StatusOK {
 		t.Fatalf("playground gemini status=%d body=%s", gemW.Code, gemW.Body.String())
 	}
-	if seenGoogKey != "go-secret" || seenOpenCodeSession != "admin-playground" {
-		t.Fatalf("expected gemini headers injected, got key=%q session=%q", seenGoogKey, seenOpenCodeSession)
+	if seenGoogAuth != "" || seenGoogKey != "go-secret" || seenGoogSession != "admin-playground" {
+		t.Fatalf("expected gemini headers injected, got auth=%q key=%q session=%q", seenGoogAuth, seenGoogKey, seenGoogSession)
 	}
 	var gemOut map[string]any
 	if err := json.Unmarshal(gemW.Body.Bytes(), &gemOut); err != nil {
@@ -764,6 +827,25 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 	}
 	if gemOut["channel"] != "go" || gemOut["upstream_protocol"] != "generate-content" || gemOut["text"] != "gem-ok" {
 		t.Fatalf("unexpected gemOut: %+v", gemOut)
+	}
+
+	ollamaReq := httptest.NewRequest(http.MethodPost, "/admin/playground/chat", bytes.NewBufferString(`{"model":"ollama-plain-err","channel":"ollama","protocol":"chat","prompt":"hello"}`))
+	ollamaReq.Header.Set("Authorization", "Bearer "+signedAdminToken(t))
+	ollamaReq.Header.Set("Content-Type", "application/json")
+	ollamaW := httptest.NewRecorder()
+	r.ServeHTTP(ollamaW, ollamaReq)
+	if ollamaW.Code != http.StatusOK {
+		t.Fatalf("playground ollama error status=%d body=%s", ollamaW.Code, ollamaW.Body.String())
+	}
+	if seenOllamaAuth != "Bearer ollama-secret" || seenOllamaSession != "" {
+		t.Fatalf("unexpected ollama headers: auth=%q session=%q", seenOllamaAuth, seenOllamaSession)
+	}
+	var ollamaOut map[string]any
+	if err := json.Unmarshal(ollamaW.Body.Bytes(), &ollamaOut); err != nil {
+		t.Fatalf("decode ollamaOut: %v", err)
+	}
+	if ollamaOut["error"] != "upstream plain text failure" {
+		t.Fatalf("expected raw non-JSON error text preserved, got %+v", ollamaOut)
 	}
 }
 

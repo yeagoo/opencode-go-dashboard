@@ -309,13 +309,7 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, 
 	if realModel == "" {
 		realModel = route.ID
 	}
-	rawSess := ""
-	if pol != nil {
-		rawSess = pol.rawSessionID
-		if rawSess == "" && pol.prefixSessionHash != "" {
-			rawSess = "pfp-" + pol.prefixSessionHash
-		}
-	}
+	rawSess := effectiveOutboundSessionID(pol, config.Get())
 	tracker := getAttemptTracker(c)
 	for i := range attempts {
 		key := &attempts[i]
@@ -339,7 +333,7 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, 
 		}
 		applyGatewayOutboundHeaders(req.Header, c.Request.Header, config.Get(), currentUpstream, upstreamProto, rawSess)
 		setContentLength(req, len(upstreamBody))
-		injectUpstreamAuth(req.Header, key.Value)
+		injectUpstreamAuth(req.Header, currentUpstream, upstreamProto, key.Value)
 
 		upstreamClient := upstream.NewClientForProxy(key.ProxyURL)
 		markUpstreamDispatched(c)
@@ -618,8 +612,9 @@ func setContentLength(req *http.Request, n int) {
 }
 
 // copyForwardHeaders forwards safe client headers to the upstream request while
-// stripping hop-by-hop, client auth, and ingress reverse-proxy / CDN headers
-// (such as Cloudflare Cf-* / Cdn-Loop / X-Forwarded-*) that can trigger upstream
+// stripping hop-by-hop (including Connection-nominated headers), client auth,
+// browser origin metadata, and ingress reverse-proxy / CDN headers (such as
+// Cloudflare Cf-* / Cdn-Loop / X-Forwarded-*) that can trigger upstream
 // Cloudflare error 1000 or leak proxy topology.
 func copyForwardHeaders(dst, src http.Header) {
 	skip := map[string]bool{
@@ -631,6 +626,8 @@ func copyForwardHeaders(dst, src http.Header) {
 		"Content-Length":           true,
 		"Content-Encoding":         true,
 		"Host":                     true,
+		"Origin":                   true,
+		"Referer":                  true,
 		"Accept-Encoding":          true,
 		"Cdn-Loop":                 true,
 		"Forwarded":                true,
@@ -639,9 +636,10 @@ func copyForwardHeaders(dst, src http.Header) {
 		"Via":                      true,
 		"X-Original-Forwarded-For": true,
 	}
+	connHop := connectionNominatedHeaders(src)
 	for k, vs := range src {
 		canon := http.CanonicalHeaderKey(k)
-		if skip[canon] || isHopHeader(k) || isIngressProxyHeader(canon) {
+		if skip[canon] || connHop[canon] || isHopHeader(k) || isIngressProxyHeader(canon) {
 			continue
 		}
 		for _, v := range vs {
@@ -650,21 +648,49 @@ func copyForwardHeaders(dst, src http.Header) {
 	}
 }
 
+// connectionNominatedHeaders extracts header names listed in Connection headers
+// per RFC 9110 section 7.6.1 so proxies strip dynamic hop-by-hop headers too.
+func connectionNominatedHeaders(h http.Header) map[string]bool {
+	vals := h.Values("Connection")
+	if len(vals) == 0 {
+		return nil
+	}
+	nominated := make(map[string]bool)
+	for _, v := range vals {
+		for _, field := range strings.Split(v, ",") {
+			if name := strings.TrimSpace(field); name != "" {
+				nominated[http.CanonicalHeaderKey(name)] = true
+			}
+		}
+	}
+	return nominated
+}
+
 func isIngressProxyHeader(canonKey string) bool {
 	return strings.HasPrefix(canonKey, "Cf-") ||
 		strings.HasPrefix(canonKey, "X-Forwarded-") ||
 		strings.HasPrefix(canonKey, "X-Envoy-")
 }
 
-// injectUpstreamAuth attaches the selected upstream key to the outbound
-// request using both Authorization and X-Api-Key for compatibility.
-func injectUpstreamAuth(h http.Header, keyValue string) {
+// injectUpstreamAuth attaches the selected upstream key using the single
+// protocol-native authentication header expected by the target upstream.
+func injectUpstreamAuth(h http.Header, upstream config.Upstream, proto config.Protocol, keyValue string) {
 	keyValue = strings.TrimSpace(keyValue)
 	if keyValue == "" {
 		return
 	}
-	h.Set("Authorization", "Bearer "+keyValue)
-	h.Set("X-Api-Key", keyValue)
+	if upstream == config.UpstreamOllama {
+		h.Set("Authorization", "Bearer "+keyValue)
+		return
+	}
+	switch proto {
+	case config.ProtocolMessages:
+		h.Set("x-api-key", keyValue)
+	case config.ProtocolGenerateContent:
+		h.Set("x-goog-api-key", keyValue)
+	default:
+		h.Set("Authorization", "Bearer "+keyValue)
+	}
 }
 
 func upstreamRequestContext(parent context.Context, stream bool) (context.Context, context.CancelFunc) {
@@ -696,8 +722,9 @@ func isHopHeader(k string) bool {
 }
 
 func copyResponseHeaders(c *gin.Context, resp *http.Response) {
+	connHop := connectionNominatedHeaders(resp.Header)
 	for k, vs := range resp.Header {
-		if isHopHeader(k) {
+		if isHopHeader(k) || connHop[http.CanonicalHeaderKey(k)] {
 			continue
 		}
 		for _, v := range vs {

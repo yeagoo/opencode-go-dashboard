@@ -109,6 +109,7 @@ func newClientWithProxy(proxyURL string) *http.Client {
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
 			},
+			TLSHandshakeTimeout: 15 * time.Second,
 			MaxIdleConns:        100,
 			MaxIdleConnsPerHost: 20,
 			IdleConnTimeout:     90 * time.Second,

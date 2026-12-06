@@ -68,7 +68,7 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 	nextCfg.AllowPrivateUpstreamHosts = "127.0.0.1"
 	nextCfg.AllowInsecureUpstreamHTTP = true
 	nextCfg.AutoPrefixSessionAffinity = true
-	nextCfg.InjectPrefixOpenCodeSession = false
+	nextCfg.InjectPrefixOpenCodeSession = true
 	config.ResetForTest(&nextCfg)
 	defer config.ResetForTest(&prevCfg)
 
@@ -275,6 +275,33 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 	if gotOllamaHits != 0 {
 		t.Fatalf("expected stateful request NEVER to failover to Ollama, got %d hits", gotOllamaHits)
 	}
+
+	// 5b. With AutoPrefixSessionAffinity=true and InjectPrefixOpenCodeSession=false,
+	//     multi-turn requests STILL stick to the same Go key locally, while sending unique
+	//     per-request gw-<16hex> x-opencode-session headers (NOT pfp-<hash>).
+	cfgNoInject := *config.Get()
+	cfgNoInject.AutoPrefixSessionAffinity = true
+	cfgNoInject.InjectPrefixOpenCodeSession = false
+	config.ResetForTest(&cfgNoInject)
+	mu.Lock()
+	seenGoAuths = nil
+	seenGoSessions = nil
+	mu.Unlock()
+	for idx, body := range []map[string]any{convATurn1, convATurn2} {
+		if w := post("/v1/chat/completions", body, nil); w.Code != http.StatusOK {
+			t.Fatalf("no-inject turn %d status=%d body=%s", idx+1, w.Code, w.Body.String())
+		}
+	}
+	mu.Lock()
+	if len(seenGoAuths) != 2 || seenGoAuths[0] != seenGoAuths[1] {
+		t.Fatalf("expected prefix affinity key stickiness with InjectPrefixOpenCodeSession=false, got %v", seenGoAuths)
+	}
+	if len(seenGoSessions) != 2 || seenGoSessions[0] == seenGoSessions[1] ||
+		len(seenGoSessions[0]) != len("gw-")+16 || seenGoSessions[0][:3] != "gw-" ||
+		len(seenGoSessions[1]) != len("gw-")+16 || seenGoSessions[1][:3] != "gw-" {
+		t.Fatalf("expected unique gw-<16hex> x-opencode-session when InjectPrefixOpenCodeSession=false, got %v", seenGoSessions)
+	}
+	mu.Unlock()
 
 	// 6. Disabling AutoPrefixSessionAffinity restores pure round-robin across turns without session headers,
 	//    while still supplying a unique per-request gw-<hex> x-opencode-session so OpenCode Go never returns 400.

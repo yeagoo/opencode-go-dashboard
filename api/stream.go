@@ -608,12 +608,18 @@ func readFirstSSEEvent(r *bufio.Reader) ([]byte, bool, error) {
 // arrives before any content, valid=false and the caller can failover.
 //
 // For non-Responses protocols, behaviour is identical to readFirstSSEEvent.
+const (
+	maxResponsesLifecycleEvents = 64
+	maxResponsesLifecycleBytes  = 4 << 20 // 4 MiB
+)
+
 func readFirstContentSSEEvent(r *bufio.Reader, inbound config.Protocol) ([]byte, bool, error) {
 	if inbound != config.ProtocolResponses {
 		return readFirstSSEEvent(r)
 	}
-	// Responses: accumulate lifecycle events but keep scanning for content.
+	// Responses: accumulate lifecycle events up to bounded limits while scanning for content.
 	var accumulated bytes.Buffer
+	lifecycleEvents := 0
 	for {
 		event, valid, err := readFirstSSEEvent(r)
 		if err != nil {
@@ -629,7 +635,11 @@ func readFirstContentSSEEvent(r *bufio.Reader, inbound config.Protocol) ([]byte,
 			// Failure terminal before any content — do NOT commit 200.
 			return nil, false, fmt.Errorf("upstream responses stream failed: %s", etype)
 		case "response.created", "response.in_progress", "response.queued":
-			// Pure lifecycle event — keep scanning.
+			// Pure lifecycle event — keep scanning within bounded event/byte caps.
+			lifecycleEvents++
+			if lifecycleEvents > maxResponsesLifecycleEvents || accumulated.Len()+len(event) > maxResponsesLifecycleBytes {
+				return nil, false, fmt.Errorf("upstream responses lifecycle preamble exceeded limit (%d events, %d bytes)", lifecycleEvents, accumulated.Len()+len(event))
+			}
 			accumulated.Write(event)
 			continue
 		default:

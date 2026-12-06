@@ -113,7 +113,7 @@ func TestPassthroughQueryKeyRemovalAndAuthConflicts(t *testing.T) {
 	if seenQuery != "alt=sse" {
 		t.Fatalf("expected upstream query alt=sse after stripping key, got %q", seenQuery)
 	}
-	if seenGoogKey != "real-upstream-gem-key" || seenAuth != "Bearer real-upstream-gem-key" {
+	if seenGoogKey != "real-upstream-gem-key" || seenAuth != "" {
 		t.Fatalf("unexpected upstream auth headers: x-goog-api-key=%q auth=%q", seenGoogKey, seenAuth)
 	}
 

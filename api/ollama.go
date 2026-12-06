@@ -164,7 +164,7 @@ func proxyOllamaRequest(c *gin.Context, p *pool.Picker, pol *requestPolicyContex
 			}
 			applyGatewayOutboundHeaders(req.Header, c.Request.Header, config.Get(), config.UpstreamOllama, upstreamProto, rawSess)
 			setContentLength(req, len(upstreamBody))
-			injectUpstreamAuth(req.Header, key.Value)
+			injectUpstreamAuth(req.Header, config.UpstreamOllama, upstreamProto, key.Value)
 
 			upstreamClient := upstream.NewClientForProxy(key.ProxyURL)
 			markUpstreamDispatched(c)
@@ -339,6 +339,14 @@ func proxyOllamaCrossProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 	if i+1 < len(attempts) {
 		return attemptResult{Retryable: true}
 	}
+	if resp.StatusCode >= 400 {
+		return attemptResult{
+			Response:  resp,
+			Status:    resp.StatusCode,
+			Err:       rr.Err,
+			Retryable: true,
+		}
+	}
 	return attemptResult{
 		Status:    http.StatusBadGateway,
 		Err:       rr.Err,
@@ -428,6 +436,14 @@ func proxyOllamaSameProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 	}
 	if i+1 < len(attempts) {
 		return attemptResult{Retryable: true}
+	}
+	if resp.StatusCode >= 400 {
+		return attemptResult{
+			Response:  resp,
+			Status:    resp.StatusCode,
+			Err:       rr.Err,
+			Retryable: true,
+		}
 	}
 	return attemptResult{
 		Status:    http.StatusBadGateway,

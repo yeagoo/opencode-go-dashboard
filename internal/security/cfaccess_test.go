@@ -234,10 +234,30 @@ func TestCloudflareAccessVerifierKeyRotationCooldownAndStaleFallback(t *testing.
 		t.Fatalf("expected 2 JWKS fetches after rotation, got %d", fetchCount.Load())
 	}
 
-	// After TTL expiry, transient certs failure falls back to previously cached valid key.
+	// After TTL expiry, transient certs failure falls back to previously cached valid key
+	// within MaxStaleAge and enforces RefreshCooldown so repeated requests do not hammer JWKS.
 	failCerts.Store(true)
 	now = now.Add(2 * time.Hour)
 	if _, err := v.VerifyToken(context.Background(), tok2); err != nil {
 		t.Fatalf("expected stale cached key fallback during transient certs outage: %v", err)
+	}
+	if fetchCount.Load() != 3 {
+		t.Fatalf("expected 3 JWKS fetches after TTL expiry attempt, got %d", fetchCount.Load())
+	}
+
+	// Second request inside RefreshCooldown during outage must reuse stale key without re-fetching.
+	now = now.Add(5 * time.Second)
+	if _, err := v.VerifyToken(context.Background(), tok2); err != nil {
+		t.Fatalf("expected stale cached key fallback during cooldown: %v", err)
+	}
+	if fetchCount.Load() != 3 {
+		t.Fatalf("expected failure cooldown to suppress repeated JWKS fetch, got %d fetches", fetchCount.Load())
+	}
+
+	// Beyond MaxStaleAge (default 24h past expiresAt), verifier MUST fail closed.
+	tok2Long := signCFJWT(t, key2, "kid-2", team, []string{aud}, "ops@example.com", now.Add(48*time.Hour))
+	now = now.Add(25 * time.Hour)
+	if _, err := v.VerifyToken(context.Background(), tok2Long); err == nil {
+		t.Fatal("expected stale key past MaxStaleAge to fail closed")
 	}
 }

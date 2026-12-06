@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -144,9 +146,24 @@ func playgroundChat(c *gin.Context) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key.Value)
-	if plan.TargetProtocol == config.ProtocolGenerateContent {
-		req.Header.Set("x-goog-api-key", key.Value)
+	if chosenChannel == config.UpstreamOllama {
+		req.Header.Set("Authorization", "Bearer "+key.Value)
+	} else {
+		switch plan.TargetProtocol {
+		case config.ProtocolMessages:
+			req.Header.Set("x-api-key", key.Value)
+		case config.ProtocolGenerateContent:
+			req.Header.Set("x-goog-api-key", key.Value)
+		default:
+			req.Header.Set("Authorization", "Bearer "+key.Value)
+		}
+	}
+	if plan.TargetProtocol == config.ProtocolMessages {
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
+	if chosenChannel == config.UpstreamGo &&
+		plan.TargetProtocol != config.ProtocolEmbeddings &&
+		plan.TargetProtocol != config.ProtocolSystemOne {
 		req.Header.Set("x-opencode-session", "admin-playground")
 	}
 	if cfg := config.Get(); cfg != nil && cfg.GatewayUA != "" {
@@ -163,11 +180,22 @@ func playgroundChat(c *gin.Context) {
 	}
 	defer resp.Body.Close()
 
-	var rawDoc map[string]any
-	decErr := json.NewDecoder(resp.Body).Decode(&rawDoc)
+	const maxPlaygroundRespBytes = 2 << 20 // 2 MiB
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPlaygroundRespBytes+1))
+	if readErr != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read upstream response: " + readErr.Error(), "latency_ms": elapsedMs})
+		return
+	}
+
 	if resp.StatusCode >= 400 {
-		picker.MarkFailureWithQuota(key.ID, resp.StatusCode, nil, "")
-		errPreview, _ := json.Marshal(rawDoc)
+		picker.MarkFailureWithQuota(key.ID, resp.StatusCode, bodyBytes, key.QuotaSnapshotJSON)
+		errText := strings.TrimSpace(string(bodyBytes))
+		if len(errText) > 2048 {
+			errText = errText[:2048] + "...(truncated)"
+		}
+		if errText == "" {
+			errText = fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode)
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"status":            resp.StatusCode,
 			"latency_ms":        elapsedMs,
@@ -175,11 +203,17 @@ func playgroundChat(c *gin.Context) {
 			"key_preview":       key.ValuePreview,
 			"upstream_protocol": string(plan.TargetProtocol),
 			"target_url":        plan.TargetURL,
-			"error":             string(errPreview),
+			"error":             errText,
 		})
 		return
 	}
-	if decErr != nil {
+	if int64(len(bodyBytes)) > maxPlaygroundRespBytes {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "upstream response exceeded 2 MiB limit", "latency_ms": elapsedMs})
+		return
+	}
+
+	var rawDoc map[string]any
+	if decErr := json.Unmarshal(bodyBytes, &rawDoc); decErr != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to parse upstream JSON: " + decErr.Error(), "latency_ms": elapsedMs})
 		return
 	}

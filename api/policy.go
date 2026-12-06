@@ -177,6 +177,24 @@ func isPreservedHarnessUA(ua string) bool {
 	return false
 }
 
+// effectiveOutboundSessionID returns the session ID that should be sent to
+// OpenCode Go in x-opencode-session when no explicit client session header is
+// present. Implicit prefix-affinity hashes are only forwarded when
+// INJECT_PREFIX_OPENCODE_SESSION is enabled; otherwise applyGatewayOutboundHeaders
+// synthesizes a unique per-request gw-<hex> ID to satisfy Go's session check.
+func effectiveOutboundSessionID(pol *requestPolicyContext, cfg *config.Config) string {
+	if pol == nil {
+		return ""
+	}
+	if pol.rawSessionID != "" {
+		return pol.rawSessionID
+	}
+	if pol.prefixSessionHash != "" && cfg != nil && cfg.InjectPrefixOpenCodeSession {
+		return "pfp-" + pol.prefixSessionHash
+	}
+	return ""
+}
+
 // applyGatewayOutboundHeaders copies safe client headers while enforcing UA and
 // protocol-appropriate session compliance.
 func applyGatewayOutboundHeaders(dst, src http.Header, cfg *config.Config, upstream config.Upstream, proto config.Protocol, rawSessionID string) {
@@ -189,6 +207,19 @@ func applyGatewayOutboundHeaders(dst, src http.Header, cfg *config.Config, upstr
 		dst.Set("User-Agent", strings.TrimSpace(cfg.GatewayUA))
 	}
 
+	// Cross-protocol Chat/Responses -> Messages requests arrive without an
+	// Anthropic version header; supply the standard API version so Anthropic-
+	// compatible upstreams do not reject them.
+	if proto == config.ProtocolMessages && strings.TrimSpace(dst.Get("anthropic-version")) == "" {
+		dst.Set("anthropic-version", "2023-06-01")
+	}
+
+	// Never forward OpenCode-specific session headers to non-Go channels (e.g. Ollama).
+	if upstream != config.UpstreamGo {
+		dst.Del("x-opencode-session")
+		return
+	}
+
 	// Embeddings and Decisions never have synthetic x-opencode-session forced upon them.
 	if proto == config.ProtocolEmbeddings || proto == config.ProtocolSystemOne {
 		return
@@ -196,9 +227,6 @@ func applyGatewayOutboundHeaders(dst, src http.Header, cfg *config.Config, upstr
 
 	// OpenCode Go strictly requires x-opencode-session (or x-session-id on chat/messages/responses)
 	// on all generative endpoints; requests without one fail with HTTP 400 MissingSessionID.
-	if upstream != config.UpstreamGo {
-		return
-	}
 	if strings.TrimSpace(dst.Get("x-opencode-session")) != "" {
 		return
 	}

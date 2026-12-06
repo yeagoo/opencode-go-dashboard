@@ -256,10 +256,7 @@ func attemptPassthroughChannel(c *gin.Context, p *pool.Picker, pol *requestPolic
 		return *pickErrRes
 	}
 
-	rawSess := ""
-	if pol != nil {
-		rawSess = pol.rawSessionID
-	}
+	rawSess := effectiveOutboundSessionID(pol, config.Get())
 	tracker := getAttemptTracker(c)
 	for i := range attempts {
 		key := &attempts[i]
@@ -304,10 +301,7 @@ func executePassthroughKeyAttempt(c *gin.Context, p *pool.Picker, key *store.Key
 	}
 	applyGatewayOutboundHeaders(req.Header, c.Request.Header, config.Get(), currentUpstream, inbound, rawSess)
 	setContentLength(req, len(upstreamBody))
-	injectUpstreamAuth(req.Header, key.Value)
-	if inbound == config.ProtocolGenerateContent {
-		req.Header.Set("x-goog-api-key", key.Value)
-	}
+	injectUpstreamAuth(req.Header, currentUpstream, inbound, key.Value)
 
 	markUpstreamDispatched(c)
 	resp, err := upstream.NewClientForProxy(key.ProxyURL).Do(req)
