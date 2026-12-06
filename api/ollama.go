@@ -181,7 +181,7 @@ func proxyOllamaRequest(c *gin.Context, p *pool.Picker, pol *requestPolicyContex
 		if result.Terminal || result.Handled {
 			return result
 		}
-		if result.Retryable && i+1 < len(attempts) {
+		if result.Retryable && result.Status != http.StatusRequestTimeout && i+1 < len(attempts) {
 			continue
 		}
 		// Non-retryable or last key — return the result to the outer loop.
@@ -336,7 +336,7 @@ func proxyOllamaCrossProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 			Retryable: false,
 		}
 	}
-	if i+1 < len(attempts) {
+	if i+1 < len(attempts) && resp.StatusCode != http.StatusRequestTimeout {
 		return attemptResult{Retryable: true}
 	}
 	if resp.StatusCode >= 400 {
@@ -434,7 +434,7 @@ func proxyOllamaSameProtocolKey(c *gin.Context, p *pool.Picker, key *store.Key,
 			Retryable: false,
 		}
 	}
-	if i+1 < len(attempts) {
+	if i+1 < len(attempts) && resp.StatusCode != http.StatusRequestTimeout {
 		return attemptResult{Retryable: true}
 	}
 	if resp.StatusCode >= 400 {

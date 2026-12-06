@@ -242,3 +242,29 @@ func TestPickAttemptsOrderAndUsageCount(t *testing.T) {
 		t.Errorf("usage_count = %d, want 1", updated.UsageCount)
 	}
 }
+
+func TestMarkFailurePreservesLongerScopeCooldown(t *testing.T) {
+	setupTestDB(t)
+	k, err := store.CreateKey(store.CreateKeyInput{Channel: "go", QuotaScope: "ws-preserve", Value: "preserve-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	longUntil := time.Now().UTC().Add(time.Hour)
+	store.CooldownQuotaScope("go", "ws-preserve", longUntil, "weekly quota exhausted")
+
+	p := NewPicker()
+	// Below-threshold MarkFailure (fail_count=1) must NOT clear the active scope cooldown.
+	p.MarkFailure(k.ID)
+	after1, _ := store.GetKeyByID(k.ID)
+	if after1.FailCount != 1 || after1.CooldownUntil == nil || after1.CooldownUntil.Before(longUntil.Add(-time.Second)) {
+		t.Fatalf("below-threshold MarkFailure wiped or shortened scope cooldown: %+v", after1)
+	}
+
+	// Above-threshold MarkFailure (30s backoff) must NOT shorten the 1h scope cooldown either.
+	p.MarkFailure(k.ID)
+	p.MarkFailure(k.ID)
+	after3, _ := store.GetKeyByID(k.ID)
+	if after3.FailCount != 3 || after3.CooldownUntil == nil || after3.CooldownUntil.Before(longUntil.Add(-time.Second)) {
+		t.Fatalf("shorter exponential backoff shortened active scope cooldown: %+v", after3)
+	}
+}

@@ -149,24 +149,23 @@ func (p *Picker) MarkSuccess(keyID uint) {
 	store.MarkKeySuccess(keyID)
 }
 
-// MarkFailure increments fail count with exponential backoff cooldown once threshold is reached.
+// MarkFailure atomically increments fail_count and applies exponential backoff
+// cooldown once threshold is reached, without clearing any active longer cooldown.
 func (p *Picker) MarkFailure(keyID uint) {
-	k, err := store.GetKeyByID(keyID)
-	if err != nil {
+	if _, err := store.GetKeyByID(keyID); err != nil {
 		return
 	}
-	newCount := k.FailCount + 1
-	var until *time.Time
-	if newCount >= p.coolConf.threshold {
-		exp := float64(newCount - p.coolConf.threshold)
-		dur := time.Duration(float64(p.coolConf.baseDuration) * math.Pow(2, exp))
-		if dur > p.coolConf.maxDuration {
-			dur = p.coolConf.maxDuration
-		}
-		t := time.Now().UTC().Add(dur)
-		until = &t
+	newCount := store.IncrementKeyFailCount(keyID)
+	if newCount < p.coolConf.threshold {
+		return
 	}
-	store.SetKeyFailure(k.ID, newCount, until)
+	exp := float64(newCount - p.coolConf.threshold)
+	dur := time.Duration(float64(p.coolConf.baseDuration) * math.Pow(2, exp))
+	if dur > p.coolConf.maxDuration {
+		dur = p.coolConf.maxDuration
+	}
+	t := time.Now().UTC().Add(dur)
+	store.SetKeyFailure(keyID, newCount, &t)
 }
 
 // MarkFailureWithQuota applies quota-aware cooldown for upstream 429 and auth

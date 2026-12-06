@@ -344,28 +344,67 @@ func proxySameProtocolSSELive(c *gin.Context, resp *http.Response,
 	return responseResult{ResponseStarted: true}
 }
 
-// tailBuffer is a ring buffer that keeps the last N bytes written to it.
-// It's used to capture the tail of an SSE stream for usage extraction
-// without buffering the entire response in memory.
+// tailBuffer is a fixed-capacity ring buffer that keeps the last N bytes
+// written to it without reallocating on every chunk. It's used to capture the
+// tail of an SSE stream for usage extraction without buffering the entire
+// response in memory.
 type tailBuffer struct {
 	buf  []byte
 	size int
+	pos  int
+	full bool
 }
 
 func newTailBuffer(size int) *tailBuffer {
-	return &tailBuffer{buf: make([]byte, 0, size), size: size}
+	if size <= 0 {
+		return &tailBuffer{}
+	}
+	return &tailBuffer{buf: make([]byte, size), size: size}
 }
 
 func (t *tailBuffer) Write(p []byte) (int, error) {
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > t.size {
-		t.buf = t.buf[len(t.buf)-t.size:]
+	if t.size <= 0 || len(p) == 0 {
+		return len(p), nil
 	}
-	return len(p), nil
+	n := len(p)
+	if n >= t.size {
+		copy(t.buf, p[n-t.size:])
+		t.pos = 0
+		t.full = true
+		return n, nil
+	}
+	first := t.size - t.pos
+	if n <= first {
+		copy(t.buf[t.pos:], p)
+		t.pos += n
+		if t.pos == t.size {
+			t.pos = 0
+			t.full = true
+		}
+	} else {
+		copy(t.buf[t.pos:], p[:first])
+		rem := n - first
+		copy(t.buf[:rem], p[first:])
+		t.pos = rem
+		t.full = true
+	}
+	return n, nil
 }
 
 func (t *tailBuffer) bytes() []byte {
-	return t.buf
+	if t.size <= 0 {
+		return nil
+	}
+	if !t.full {
+		return t.buf[:t.pos]
+	}
+	if t.pos == 0 {
+		return t.buf
+	}
+	out := make([]byte, t.size)
+	first := copy(out, t.buf[t.pos:])
+	copy(out[first:], t.buf[:t.pos])
+	return out
 }
 
 // ---------------------------------------------------------------------------

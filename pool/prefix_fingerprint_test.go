@@ -28,6 +28,21 @@ func TestExtractPrefixFingerprintProtocolsAndGuards(t *testing.T) {
 		t.Fatalf("expected different conversations with same system prompt to get distinct digests: %q vs %q", dOther, d1)
 	}
 
+	// 1b. Equivalent string vs single text block encodings produce the same digest,
+	//     and empty system: [] does not abort fingerprinting.
+	chatBlocks := []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"system","content":[{"type":"text","text":"You are a Go code reviewer."}]},{"role":"user","content":[{"type":"text","text":"Review auth.go JWT validation logic."}]}]}`)
+	dBlocks, rBlocks := ExtractPrefixFingerprint(config.ProtocolChat, chatBlocks)
+	if dBlocks != d1 || rBlocks != "" {
+		t.Fatalf("expected string and single text-block encodings to produce identical digest, got (%q,%q) vs %q", dBlocks, rBlocks, d1)
+	}
+	msgEmptySys := []byte(`{"model":"deepseek-v4.1-flash","system":[],"messages":[{"role":"user","content":"Explain SQLite WAL checkpoints."}]}`)
+	msgNoSys := []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Explain SQLite WAL checkpoints."}]}`)
+	me1, mer1 := ExtractPrefixFingerprint(config.ProtocolMessages, msgEmptySys)
+	me2, mer2 := ExtractPrefixFingerprint(config.ProtocolMessages, msgNoSys)
+	if me1 == "" || mer1 != "" || me1 != me2 || mer2 != "" {
+		t.Fatalf("expected empty system array to match omitted system, got (%q,%q) vs (%q,%q)", me1, mer1, me2, mer2)
+	}
+
 	// 2. Messages: top-level system + first user text block stable across turns.
 	msgT1 := []byte(`{"model":"deepseek-v4.1-flash","system":[{"type":"text","text":"System instruction"}],"messages":[{"role":"user","content":[{"type":"text","text":"Explain SQLite WAL checkpoints."}]}]}`)
 	msgT2 := []byte(`{"model":"deepseek-v4.1-flash","system":[{"type":"text","text":"System instruction"}],"messages":[{"role":"user","content":[{"type":"text","text":"Explain SQLite WAL checkpoints."}]},{"role":"assistant","content":"WAL appends frames."},{"role":"user","content":"What about busy_timeout?"}]}`)
@@ -138,6 +153,19 @@ func TestPrefixAffinityIsolationFailoverAndStatefulSeparation(t *testing.T) {
 	afterRebind, _, err := p.ResolveSessionAttempts(pfpOpts)
 	if err != nil || len(afterRebind) != 2 || afterRebind[0].ID != k1.ID {
 		t.Fatalf("expected rebind to k1 after failover, got (%+v, %v)", afterRebind, err)
+	}
+
+	// Verify empty ChannelOrGroup normalizes consistently across BindSession and ResolveSessionAttempts.
+	emptyGroupOpts := SessionPickOptions{
+		TokenID:           2,
+		ChannelOrGroup:    "",
+		RouteID:           "deepseek-v4.1-flash",
+		PrefixFingerprint: "empty-group-digest",
+	}
+	p.BindSession(emptyGroupOpts, k2.ID)
+	egAttempts, _, err := p.ResolveSessionAttempts(emptyGroupOpts)
+	if err != nil || len(egAttempts) < 2 || egAttempts[0].ID != k2.ID {
+		t.Fatalf("expected empty ChannelOrGroup to normalize consistently across bind/resolve, got %+v err=%v", egAttempts, err)
 	}
 
 	// Verify prefix cache TTL expiry independently of explicit sessions.

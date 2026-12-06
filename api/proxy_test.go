@@ -281,7 +281,9 @@ func TestOllamaSameProtocol408PreservesStatusCode(t *testing.T) {
 	}
 	defer func() { _ = store.Close() }()
 
+	var hits atomic.Int32
 	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusRequestTimeout)
 		_, _ = w.Write([]byte(`{"error":{"message":"request timed out"}}`))
@@ -296,8 +298,11 @@ func TestOllamaSameProtocol408PreservesStatusCode(t *testing.T) {
 	config.ResetForTest(&cfg)
 	defer config.ResetForTest(&prev)
 
-	if _, err := store.CreateKey(store.CreateKeyInput{Channel: "ollama", Value: "ollama-408-key", Weight: 1}); err != nil {
-		t.Fatalf("seed ollama key: %v", err)
+	if _, err := store.CreateKey(store.CreateKeyInput{Channel: "ollama", Value: "ollama-408-key-1", Weight: 1}); err != nil {
+		t.Fatalf("seed ollama key 1: %v", err)
+	}
+	if _, err := store.CreateKey(store.CreateKeyInput{Channel: "ollama", Value: "ollama-408-key-2", Weight: 1}); err != nil {
+		t.Fatalf("seed ollama key 2: %v", err)
 	}
 	_, rawTok, err := store.CreateToken(store.CreateTokenInput{Name: "ollama-408-client"})
 	if err != nil {
@@ -326,6 +331,75 @@ func TestOllamaSameProtocol408PreservesStatusCode(t *testing.T) {
 
 	if w.Code != http.StatusRequestTimeout {
 		t.Fatalf("expected preserved 408 Request Timeout, got %d body=%s", w.Code, w.Body.String())
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected Ollama 408 NOT to replay across sibling keys, got %d hits", got)
+	}
+}
+
+type fakeTimeoutError struct{}
+
+func (fakeTimeoutError) Error() string   { return "net/http: TLS handshake timeout" }
+func (fakeTimeoutError) Timeout() bool   { return true }
+func (fakeTimeoutError) Temporary() bool { return true }
+
+func TestClassifyUpstreamDoErrorPreWriteTimeoutIsRetryable(t *testing.T) {
+	preWrite := classifyUpstreamDoError(context.Background(), fakeTimeoutError{}, false)
+	if preWrite.OutcomeUnknown || preWrite.Terminal || !preWrite.MarkKeyFail || preWrite.Status != http.StatusGatewayTimeout {
+		t.Fatalf("pre-write timeout should be retryable 504 without OutcomeUnknown, got %+v", preWrite)
+	}
+
+	postWrite := classifyUpstreamDoError(context.Background(), fakeTimeoutError{}, true)
+	if !postWrite.OutcomeUnknown || !postWrite.Terminal || postWrite.MarkKeyFail || postWrite.Status != http.StatusGatewayTimeout {
+		t.Fatalf("post-write timeout must stay non-replayable OutcomeUnknown 504, got %+v", postWrite)
+	}
+}
+
+func TestIsPreservedHarnessUAAndSanitizeSessionHeader(t *testing.T) {
+	for _, wantTrue := range []string{"opencode/1.2", "claude-code/2.0", "pi/0.4.1", "pi-coding-agent/1.0", "roo-code/3.1", "OpenAI/Python 1.50.0", "Mozilla/5.0 (compatible; Cursor/0.45)"} {
+		if !isPreservedHarnessUA(wantTrue) {
+			t.Fatalf("expected isPreservedHarnessUA(%q) = true", wantTrue)
+		}
+	}
+	for _, wantFalse := range []string{"", "go-http-client/2.0", "ApiClient/1.0", "RootClient/2.0", "rapid-fetcher/1.0"} {
+		if isPreservedHarnessUA(wantFalse) {
+			t.Fatalf("expected isPreservedHarnessUA(%q) = false", wantFalse)
+		}
+	}
+
+	if got := sanitizeSessionHeaderValue("valid-sess_01:abc.xyz"); got != "valid-sess_01:abc.xyz" {
+		t.Fatalf("unexpected sanitized value: %q", got)
+	}
+	for _, bad := range []string{"", "bad\r\nheader", "has space", "ctrl\x00char", strings.Repeat("a", 129)} {
+		if got := sanitizeSessionHeaderValue(bad); got != "" {
+			t.Fatalf("expected sanitizeSessionHeaderValue(%q) = \"\", got %q", bad, got)
+		}
+	}
+
+	dst := http.Header{}
+	applyGatewayOutboundHeaders(dst, http.Header{}, config.Get(), config.UpstreamGo, config.ProtocolChat, "bad\r\nsession")
+	if got := dst.Get("x-opencode-session"); !strings.HasPrefix(got, "gw-") {
+		t.Fatalf("expected invalid rawSessionID to fall back to gw-<hex>, got %q", got)
+	}
+}
+
+func TestTailBufferRingWraparound(t *testing.T) {
+	tb := newTailBuffer(8)
+	_, _ = tb.Write([]byte("abcd"))
+	if got := string(tb.bytes()); got != "abcd" {
+		t.Fatalf("partial write got %q, want abcd", got)
+	}
+	_, _ = tb.Write([]byte("efghij"))
+	if got := string(tb.bytes()); got != "cdefghij" {
+		t.Fatalf("wraparound write got %q, want cdefghij", got)
+	}
+	_, _ = tb.Write([]byte("0123456789"))
+	if got := string(tb.bytes()); got != "23456789" {
+		t.Fatalf("oversized write got %q, want 23456789", got)
+	}
+	_, _ = tb.Write([]byte("XY"))
+	if got := string(tb.bytes()); got != "456789XY" {
+		t.Fatalf("post-reset wraparound got %q, want 456789XY", got)
 	}
 }
 

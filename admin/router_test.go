@@ -847,6 +847,25 @@ func TestAdminPlaygroundChatAndGeminiPassthrough(t *testing.T) {
 	if ollamaOut["error"] != "upstream plain text failure" {
 		t.Fatalf("expected raw non-JSON error text preserved, got %+v", ollamaOut)
 	}
+	// Playground upstream errors must NOT poison production key fail counts or cooldowns.
+	ollamaKeys, err := store.ListKeys("ollama")
+	if err != nil || len(ollamaKeys) != 1 {
+		t.Fatalf("list ollama keys: len=%d err=%v", len(ollamaKeys), err)
+	}
+	if ollamaKeys[0].FailCount != 0 || ollamaKeys[0].CooldownUntil != nil {
+		t.Fatalf("expected playground error not to poison production key, got fail_count=%d cooldown=%v",
+			ollamaKeys[0].FailCount, ollamaKeys[0].CooldownUntil)
+	}
+
+	// Explicit channel not configured for model must return 400 Bad Request.
+	badChanReq := httptest.NewRequest(http.MethodPost, "/admin/playground/chat", bytes.NewBufferString(`{"model":"glm-5.1","channel":"ollama","prompt":"hello"}`))
+	badChanReq.Header.Set("Authorization", "Bearer "+signedAdminToken(t))
+	badChanReq.Header.Set("Content-Type", "application/json")
+	badChanW := httptest.NewRecorder()
+	r.ServeHTTP(badChanW, badChanReq)
+	if badChanW.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unconfigured playground channel, got %d body=%s", badChanW.Code, badChanW.Body.String())
+	}
 }
 
 func TestAdminTokenClearExpiresAt(t *testing.T) {

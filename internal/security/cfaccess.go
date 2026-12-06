@@ -128,7 +128,12 @@ func NewCloudflareAccessVerifier(cfg CloudflareAccessConfig) (*CloudflareAccessV
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultCFAccessTimeout}
+		client = &http.Client{
+			Timeout: defaultCFAccessTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	cacheTTL := cfg.CacheTTL
 	if cacheTTL <= 0 {
@@ -335,7 +340,15 @@ type cfJWK struct {
 }
 
 func (v *CloudflareAccessVerifier) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.certsURL, nil)
+	// Detach from caller cancellation so an unauthenticated client disconnecting
+	// mid-refresh cannot poison the shared JWKS failure cooldown window.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCFAccessTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, v.certsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build cf access certs request: %w", err)
 	}
@@ -348,9 +361,12 @@ func (v *CloudflareAccessVerifier) fetchJWKS(ctx context.Context) (map[string]*r
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fetch cf access certs returned status %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCFAccessJWKSBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCFAccessJWKSBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read cf access certs: %w", err)
+	}
+	if int64(len(body)) > maxCFAccessJWKSBytes {
+		return nil, fmt.Errorf("cf access certs response exceeded %d bytes", maxCFAccessJWKSBytes)
 	}
 
 	var doc cfJWKSResponse
@@ -391,11 +407,11 @@ func parseRSAPublicKeyFromJWK(nRaw, eRaw string) (*rsa.PublicKey, error) {
 		return nil, fmt.Errorf("invalid jwk exponent")
 	}
 	n := new(big.Int).SetBytes(nBytes)
-	if n.BitLen() < 1024 {
+	if n.BitLen() < 2048 {
 		return nil, fmt.Errorf("rsa modulus too short: %d bits", n.BitLen())
 	}
 	eVal := new(big.Int).SetBytes(eBytes)
-	if !eVal.IsInt64() {
+	if eVal.BitLen() > 31 || !eVal.IsInt64() {
 		return nil, fmt.Errorf("rsa exponent overflow")
 	}
 	e := int(eVal.Int64())

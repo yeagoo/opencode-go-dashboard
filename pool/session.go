@@ -205,6 +205,14 @@ func prefixAffinityCacheKey(opts SessionPickOptions) (hashKey string, displayHas
 	return "pfp:" + h, h
 }
 
+func normalizeSessionGroup(group string) string {
+	group = strings.TrimSpace(group)
+	if group == "" {
+		return "go"
+	}
+	return group
+}
+
 // ResolveSessionAttempts returns candidate keys ordered by session affinity, enforcing
 // strict key state-locking whenever StatefulReason is non-empty (or previous_response_id is set).
 // Implicit prefix fingerprints are strictly soft-affinity hints stored in an isolated cache
@@ -213,11 +221,8 @@ func (p *Picker) ResolveSessionAttempts(opts SessionPickOptions) (attempts []sto
 	if p == nil {
 		return nil, "", ErrNoAvailableKey
 	}
-	group := strings.TrimSpace(opts.ChannelOrGroup)
-	if group == "" {
-		group = "go"
-		opts.ChannelOrGroup = group
-	}
+	group := normalizeSessionGroup(opts.ChannelOrGroup)
+	opts.ChannelOrGroup = group
 
 	sKey, sessHash := sessionCacheKey(opts)
 	rKey := responseIDCacheKey(opts.TokenID, group, opts.PreviousResponseID)
@@ -300,6 +305,7 @@ func (p *Picker) BindSession(opts SessionPickOptions, keyID uint) {
 	if p == nil || keyID == 0 {
 		return
 	}
+	opts.ChannelOrGroup = normalizeSessionGroup(opts.ChannelOrGroup)
 	sKey, _ := sessionCacheKey(opts)
 	rKey := responseIDCacheKey(opts.TokenID, opts.ChannelOrGroup, opts.PreviousResponseID)
 	if p.sessions != nil {
@@ -323,7 +329,7 @@ func (p *Picker) BindResponseID(tokenID uint, channelOrGroup, responseID string,
 	if p == nil || p.sessions == nil || keyID == 0 {
 		return
 	}
-	if rKey := responseIDCacheKey(tokenID, channelOrGroup, responseID); rKey != "" {
+	if rKey := responseIDCacheKey(tokenID, normalizeSessionGroup(channelOrGroup), responseID); rKey != "" {
 		p.sessions.Set(rKey, keyID)
 	}
 }

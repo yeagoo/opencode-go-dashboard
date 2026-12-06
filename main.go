@@ -65,12 +65,14 @@ func main() {
 
 	loadModelRoutes()
 	loadModelMappings()
-	if result, err := modelsync.Sync(context.Background(), modelsync.Options{}); err != nil {
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if result, err := modelsync.Sync(syncCtx, modelsync.Options{}); err != nil {
 		log.Printf("warn: model catalog sync failed: %v", err)
 	} else {
 		log.Printf("synced model catalog: opencode=%d ollama=%d matched=%d created=%d updated=%d warnings=%v",
 			result.OpenCodeCount, result.OllamaCount, result.MatchedCount, result.CreatedCount, result.UpdatedCount, result.Warnings)
 	}
+	syncCancel()
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()

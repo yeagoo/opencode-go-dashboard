@@ -393,23 +393,37 @@ func MarkKeySuccess(id uint) {
 	_, _ = getWriteDB().Exec(`UPDATE keys SET fail_count = 0, cooldown_until = NULL, updated_at = ? WHERE id = ?`, now, id)
 }
 
-// SetKeyFailure updates fail_count and optionally sets cooldown_until.
+// SetKeyFailure updates fail_count and optionally extends cooldown_until without
+// clearing or shortening an already-active longer cooldown (e.g. quota-scope cooldown).
 func SetKeyFailure(id uint, failCount int, cooldownUntil *time.Time) {
 	now := time.Now().UTC()
 	updateKeyRuntime(id, func(rt *KeyRuntime) {
-		rt.FailCount = failCount
-		rt.CooldownUntil = cloneTimePtr(cooldownUntil)
+		if failCount > rt.FailCount {
+			rt.FailCount = failCount
+		}
+		if cooldownUntil != nil && (rt.CooldownUntil == nil || cooldownUntil.After(*rt.CooldownUntil)) {
+			rt.CooldownUntil = cloneTimePtr(cooldownUntil)
+		}
 	})
-	_, _ = getWriteDB().Exec(`UPDATE keys SET fail_count = ?, cooldown_until = ?, updated_at = ? WHERE id = ?`, failCount, nullableTime(cooldownUntil), now, id)
+	if cooldownUntil == nil {
+		_, _ = getWriteDB().Exec(`UPDATE keys SET fail_count = CASE WHEN fail_count < ? THEN ? ELSE fail_count END, updated_at = ? WHERE id = ?`, failCount, failCount, now, id)
+		return
+	}
+	_, _ = getWriteDB().Exec(`UPDATE keys SET fail_count = CASE WHEN fail_count < ? THEN ? ELSE fail_count END, cooldown_until = CASE WHEN cooldown_until IS NULL OR cooldown_until < ? THEN ? ELSE cooldown_until END, updated_at = ? WHERE id = ?`,
+		failCount, failCount, *cooldownUntil, *cooldownUntil, now, id)
 }
 
-// IncrementKeyFailCount increments fail_count without altering cooldown_until.
-func IncrementKeyFailCount(id uint) {
+// IncrementKeyFailCount atomically increments fail_count without altering
+// cooldown_until and returns the new fail count.
+func IncrementKeyFailCount(id uint) int {
 	now := time.Now().UTC()
+	var newCount int
 	updateKeyRuntime(id, func(rt *KeyRuntime) {
 		rt.FailCount++
+		newCount = rt.FailCount
 	})
 	_, _ = getWriteDB().Exec(`UPDATE keys SET fail_count = fail_count + 1, updated_at = ? WHERE id = ?`, now, id)
+	return newCount
 }
 
 // CooldownQuotaScope applies a cooldown (and optional error note) across all keys

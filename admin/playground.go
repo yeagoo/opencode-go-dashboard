@@ -63,7 +63,12 @@ func playgroundChat(c *gin.Context) {
 	route := res.Route
 
 	chosenChannel := config.Upstream(strings.ToLower(strings.TrimSpace(body.Channel)))
-	if chosenChannel == "" {
+	if chosenChannel != "" {
+		if !config.IsValidUpstream(chosenChannel) || !routeSupportsChannel(route, chosenChannel) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("channel %q is not configured for model %q", chosenChannel, route.ID)})
+			return
+		}
+	} else {
 		if len(route.Upstreams) > 0 {
 			chosenChannel = route.Upstreams[0]
 		} else {
@@ -172,9 +177,10 @@ func playgroundChat(c *gin.Context) {
 
 	start := time.Now()
 	resp, err := upstream.NewClientForProxy(key.ProxyURL).Do(req)
-	elapsedMs := time.Since(start).Milliseconds()
 	if err != nil {
-		picker.MarkFailure(key.ID)
+		// Playground probes share production keys; never cool down live keys on
+		// admin test cancellations, timeouts, or probe transport errors.
+		elapsedMs := time.Since(start).Milliseconds()
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "latency_ms": elapsedMs})
 		return
 	}
@@ -182,13 +188,14 @@ func playgroundChat(c *gin.Context) {
 
 	const maxPlaygroundRespBytes = 2 << 20 // 2 MiB
 	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPlaygroundRespBytes+1))
+	elapsedMs := time.Since(start).Milliseconds()
 	if readErr != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read upstream response: " + readErr.Error(), "latency_ms": elapsedMs})
 		return
 	}
 
 	if resp.StatusCode >= 400 {
-		picker.MarkFailureWithQuota(key.ID, resp.StatusCode, bodyBytes, key.QuotaSnapshotJSON)
+		// Do not mutate shared production key cooldowns from interactive Playground probes.
 		errText := strings.TrimSpace(string(bodyBytes))
 		if len(errText) > 2048 {
 			errText = errText[:2048] + "...(truncated)"
@@ -231,6 +238,21 @@ func playgroundChat(c *gin.Context) {
 		"reasoning":         reasoning,
 		"usage":             rawDoc["usage"],
 	})
+}
+
+func routeSupportsChannel(route config.ModelRoute, ch config.Upstream) bool {
+	if len(route.Upstreams) > 0 {
+		for _, u := range route.Upstreams {
+			if u == ch {
+				return true
+			}
+		}
+		return false
+	}
+	if route.Upstream != "" {
+		return route.Upstream == ch
+	}
+	return ch == config.UpstreamGo
 }
 
 func extractPlaygroundText(proto config.Protocol, doc map[string]any) (text, reasoning string) {

@@ -40,7 +40,7 @@ func CFAccessMiddleware(verifier *security.CloudflareAccessVerifier) gin.Handler
 	return func(c *gin.Context) {
 		identity, err := verifier.VerifyRequest(c.Request.Context(), c.Request)
 		if err != nil {
-			log.Printf("warn: cloudflare access denied %s %s from %s: %v", c.Request.Method, c.Request.URL.Path, c.ClientIP(), err)
+			log.Printf("warn: cloudflare access denied %s %q from %s: %v", c.Request.Method, c.Request.URL.Path, c.ClientIP(), err)
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
 				"error": "cloudflare access authentication required",
 			})

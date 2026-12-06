@@ -168,13 +168,37 @@ func isGenericOrEmptyUA(ua string) bool {
 }
 
 func isPreservedHarnessUA(ua string) bool {
-	trimmed := strings.TrimSpace(strings.ToLower(ua))
-	for _, p := range preservedHarnessPrefixes {
-		if strings.Contains(trimmed, p) {
+	tokens := strings.FieldsFunc(strings.ToLower(strings.TrimSpace(ua)), func(r rune) bool {
+		switch r {
+		case ' ', '\t', '/', ';', '(', ')', ',':
 			return true
+		}
+		return false
+	})
+	for _, tok := range tokens {
+		for _, p := range preservedHarnessPrefixes {
+			if tok == p || strings.HasPrefix(tok, p+"-") || strings.HasPrefix(tok, p+"_") {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// sanitizeSessionHeaderValue rejects empty, overly long, or non-visible ASCII
+// session IDs so untrusted values (e.g. prompt_cache_key with CR/LF) cannot
+// poison outbound header encoding or key failure counters.
+func sanitizeSessionHeaderValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return ""
+		}
+	}
+	return s
 }
 
 // effectiveOutboundSessionID returns the session ID that should be sent to
@@ -233,7 +257,7 @@ func applyGatewayOutboundHeaders(dst, src http.Header, cfg *config.Config, upstr
 	if proto != config.ProtocolGenerateContent && strings.TrimSpace(dst.Get("x-session-id")) != "" {
 		return
 	}
-	if s := strings.TrimSpace(rawSessionID); s != "" {
+	if s := sanitizeSessionHeaderValue(rawSessionID); s != "" {
 		dst.Set("x-opencode-session", s)
 		return
 	}
@@ -318,14 +342,23 @@ func classifyUpstreamDoError(parentCtx context.Context, err error, wrote bool) d
 	isDialErr := isDialBeforeWriteError(err)
 	isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout() && !isDialErr)
 	if isTimeout {
+		if wrote {
+			return doErrorClassification{
+				Status:         http.StatusGatewayTimeout,
+				ErrorType:      "upstream_timeout",
+				OutcomeStatus:  store.OutcomeUnknown,
+				Message:        "upstream request timed out (outcome unknown; not replayed)",
+				OutcomeUnknown: true,
+				Terminal:       true,
+				MarkKeyFail:    false,
+			}
+		}
 		return doErrorClassification{
-			Status:         http.StatusGatewayTimeout,
-			ErrorType:      "upstream_timeout",
-			OutcomeStatus:  store.OutcomeUnknown,
-			Message:        "upstream request timed out (outcome unknown; not replayed)",
-			OutcomeUnknown: true,
-			Terminal:       true,
-			MarkKeyFail:    false,
+			Status:        http.StatusGatewayTimeout,
+			ErrorType:     "upstream_timeout",
+			OutcomeStatus: store.OutcomeError,
+			Message:       "upstream timed out before request transmission: " + err.Error(),
+			MarkKeyFail:   true,
 		}
 	}
 	if wrote && !isDialErr {

@@ -170,7 +170,8 @@ func extractResponsesPrefixFingerprint(h hash.Hash, rawBody []byte) (string, str
 		return "", "no_input"
 	}
 
-	// Responses input can be a plain string prompt.
+	// Responses input can be a plain string prompt. Normalize to the same
+	// canonical single-text-block framing used for structured input arrays.
 	if trimmedInput[0] == '"' {
 		var s string
 		if err := json.Unmarshal(trimmedInput, &s); err != nil {
@@ -180,7 +181,8 @@ func extractResponsesPrefixFingerprint(h hash.Hash, rawBody []byte) (string, str
 		if utf8.RuneCountInString(s) < minPrefixUserRunes {
 			return "", "short_or_missing_user"
 		}
-		writeFramed(h, "user:string", s)
+		writeFramed(h, "user:blocks", "1")
+		writeFramed(h, "user:text", s)
 		return hex.EncodeToString(h.Sum(nil)), ""
 	}
 
@@ -244,9 +246,10 @@ func extractResponsesPrefixFingerprint(h hash.Hash, rawBody []byte) (string, str
 }
 
 // hashTextContent streams a JSON string or text-only content block array into h with
-// explicit role, block-type, and byte-length framing. Any non-text/unknown block
-// returns ok=false so callers cleanly fall back to round-robin instead of risking
-// partial-prefix collisions.
+// canonical role, block-count, and byte-length framing so equivalent string and
+// single-text-block encodings hash identically. Empty strings and empty arrays
+// contribute no frames (ok=true, runes=0) so empty system arrays do not abort
+// fingerprinting. Any non-text/unknown block returns ok=false.
 func hashTextContent(h hash.Hash, role string, raw json.RawMessage, allowInputText bool) (int, bool) {
 	trimmed := bytesTrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
@@ -258,7 +261,11 @@ func hashTextContent(h hash.Hash, role string, raw json.RawMessage, allowInputTe
 			return 0, false
 		}
 		s = strings.TrimSpace(s)
-		writeFramed(h, role+":string", s)
+		if s == "" {
+			return 0, true
+		}
+		writeFramed(h, role+":blocks", "1")
+		writeFramed(h, role+":text", s)
 		return utf8.RuneCountInString(s), true
 	}
 	if trimmed[0] != '[' {
@@ -268,10 +275,13 @@ func hashTextContent(h hash.Hash, role string, raw json.RawMessage, allowInputTe
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
-	if err := json.Unmarshal(trimmed, &blocks); err != nil || len(blocks) == 0 {
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
 		return 0, false
 	}
-	writeFramed(h, role+":blocks", strconv.Itoa(len(blocks)))
+	if len(blocks) == 0 {
+		return 0, true
+	}
+	texts := make([]string, 0, len(blocks))
 	totalRunes := 0
 	for _, b := range blocks {
 		bt := strings.ToLower(strings.TrimSpace(b.Type))
@@ -280,8 +290,12 @@ func hashTextContent(h hash.Hash, role string, raw json.RawMessage, allowInputTe
 			return 0, false
 		}
 		txt := strings.TrimSpace(b.Text)
-		writeFramed(h, role+":"+bt, txt)
+		texts = append(texts, txt)
 		totalRunes += utf8.RuneCountInString(txt)
+	}
+	writeFramed(h, role+":blocks", strconv.Itoa(len(texts)))
+	for _, txt := range texts {
+		writeFramed(h, role+":text", txt)
 	}
 	return totalRunes, true
 }

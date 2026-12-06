@@ -261,3 +261,66 @@ func TestCloudflareAccessVerifierKeyRotationCooldownAndStaleFallback(t *testing.
 		t.Fatal("expected stale key past MaxStaleAge to fail closed")
 	}
 }
+
+func TestCloudflareAccessVerifierCallerCancelDoesNotPoisonJWKS(t *testing.T) {
+	key1 := generateTestRSAKey(t)
+	const (
+		team = "https://example-team.cloudflareaccess.com"
+		aud  = "aud-tag-cancel"
+	)
+
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(cfJWKSResponse{
+			Keys: []cfJWK{rsaPublicToJWK("kid-1", &key1.PublicKey)},
+		})
+	}))
+	defer jwksSrv.Close()
+
+	now := time.Now().UTC()
+	v, err := NewCloudflareAccessVerifier(CloudflareAccessConfig{
+		TeamDomain:      team,
+		Audiences:       []string{aud},
+		CertsURL:        jwksSrv.URL,
+		HTTPClient:      jwksSrv.Client(),
+		CacheTTL:        time.Hour,
+		RefreshCooldown: 30 * time.Second,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewCloudflareAccessVerifier: %v", err)
+	}
+
+	// Unauthenticated caller with an already-canceled context and unknown kid triggers refresh,
+	// which must succeed independently of caller cancellation and populate valid keys.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	bogusTok := signCFJWT(t, key1, "kid-bogus", team, []string{aud}, "attacker@example.com", now.Add(time.Hour))
+	if _, err := v.VerifyToken(canceledCtx, bogusTok); err == nil {
+		t.Fatal("expected bogus kid rejected")
+	}
+
+	// Legitimate token with kid-1 must verify immediately using the populated cache (no failure cooldown).
+	validTok := signCFJWT(t, key1, "kid-1", team, []string{aud}, "ops@example.com", now.Add(time.Hour))
+	if id, err := v.VerifyToken(context.Background(), validTok); err != nil || id != "ops@example.com" {
+		t.Fatalf("expected valid token accepted after canceled caller probe, got id=%q err=%v", id, err)
+	}
+}
+
+func TestParseRSAPublicKeyFromJWKRejectsWeakModulusAndHugeExponent(t *testing.T) {
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("generate 1024-bit rsa key: %v", err)
+	}
+	weakJWK := rsaPublicToJWK("weak", &weakKey.PublicKey)
+	if _, err := parseRSAPublicKeyFromJWK(weakJWK.N, weakJWK.E); err == nil {
+		t.Fatal("expected 1024-bit RSA key rejected")
+	}
+
+	strongKey := generateTestRSAKey(t)
+	strongJWK := rsaPublicToJWK("strong", &strongKey.PublicKey)
+	// Exponent >= 2^31 (odd, 5 bytes) must be rejected to prevent 32-bit int truncation.
+	hugeExp := base64.RawURLEncoding.EncodeToString([]byte{0x01, 0x00, 0x00, 0x00, 0x01})
+	if _, err := parseRSAPublicKeyFromJWK(strongJWK.N, hugeExp); err == nil {
+		t.Fatal("expected >31-bit RSA exponent rejected")
+	}
+}
