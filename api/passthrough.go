@@ -198,7 +198,7 @@ func proxyPassthroughRequest(c *gin.Context, p *pool.Picker, inbound config.Prot
 			_ = lastResult.Response.Body.Close()
 		}
 		lastResult = result
-		if result.Retryable && ui+1 < len(upstreamsToTry) {
+		if allowChannelFailover(c, pol, result, ui, len(upstreamsToTry)) {
 			continue
 		}
 		break

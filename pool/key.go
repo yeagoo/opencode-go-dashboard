@@ -20,10 +20,11 @@ var ErrNoAvailableKey = errors.New("no available key for group")
 // Picker is a concurrency-safe credential pool with weighted round-robin scheduling
 // and exponential-backoff / quota-aware cooldown.
 type Picker struct {
-	mu       sync.Mutex
-	cursor   map[string]int64
-	coolConf cooldownConfig
-	sessions *SessionAffinityCache
+	mu             sync.Mutex
+	cursor         map[string]int64
+	coolConf       cooldownConfig
+	sessions       *SessionAffinityCache
+	prefixAffinity *SessionAffinityCache
 }
 
 type cooldownConfig struct {
@@ -41,7 +42,8 @@ func NewPicker() *Picker {
 			baseDuration: 30 * time.Second,
 			maxDuration:  10 * time.Minute,
 		},
-		sessions: NewSessionAffinityCache(10000, 30*time.Minute),
+		sessions:       NewSessionAffinityCache(10000, 30*time.Minute),
+		prefixAffinity: NewSessionAffinityCache(4096, 15*time.Minute),
 	}
 }
 

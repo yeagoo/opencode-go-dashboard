@@ -208,7 +208,7 @@ func proxyRequest(c *gin.Context, p *pool.Picker, inbound config.Protocol, upstr
 				return
 			}
 			lastResult = result
-			if result.Retryable && ui+1 < len(upstreamsToTry) {
+			if allowChannelFailover(c, pol, result, ui, len(upstreamsToTry)) {
 				continue
 			}
 			break
@@ -220,7 +220,7 @@ func proxyRequest(c *gin.Context, p *pool.Picker, inbound config.Protocol, upstr
 			return
 		}
 		lastResult = result
-		if result.Retryable && ui+1 < len(upstreamsToTry) {
+		if allowChannelFailover(c, pol, result, ui, len(upstreamsToTry)) {
 			continue
 		}
 		break
@@ -312,6 +312,9 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, 
 	rawSess := ""
 	if pol != nil {
 		rawSess = pol.rawSessionID
+		if rawSess == "" && pol.prefixSessionHash != "" && config.Get().InjectPrefixOpenCodeSession {
+			rawSess = "pfp-" + pol.prefixSessionHash
+		}
 	}
 	tracker := getAttemptTracker(c)
 	for i := range attempts {

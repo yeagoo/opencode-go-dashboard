@@ -152,6 +152,7 @@ type SessionPickOptions struct {
 	ChannelOrGroup     string
 	RouteID            string
 	RawSessionID       string
+	PrefixFingerprint  string // implicit conversation prefix digest (soft affinity only, never stateful hard-lock)
 	PreviousResponseID string
 	StatefulReason     string // "previous_response_id" | "thinking_signature" | "redacted_thinking" | ""
 }
@@ -193,8 +194,21 @@ func responseIDCacheKey(tokenID uint, channelOrGroup, responseID string) string 
 	return "resp:" + security.HashSession(tokenID, id, "responses", channelOrGroup)
 }
 
+func prefixAffinityCacheKey(opts SessionPickOptions) (hashKey string, displayHash string) {
+	if strings.TrimSpace(opts.PrefixFingerprint) == "" {
+		return "", ""
+	}
+	h, ok := security.HashPrefixAffinity(opts.TokenID, opts.RouteID, opts.ChannelOrGroup, opts.PrefixFingerprint)
+	if !ok || h == "" {
+		return "", ""
+	}
+	return "pfp:" + h, h
+}
+
 // ResolveSessionAttempts returns candidate keys ordered by session affinity, enforcing
 // strict key state-locking whenever StatefulReason is non-empty (or previous_response_id is set).
+// Implicit prefix fingerprints are strictly soft-affinity hints stored in an isolated cache
+// and are NEVER consulted or bound for stateful requests.
 func (p *Picker) ResolveSessionAttempts(opts SessionPickOptions) (attempts []store.Key, sessionHash string, err error) {
 	if p == nil {
 		return nil, "", ErrNoAvailableKey
@@ -226,6 +240,20 @@ func (p *Picker) ResolveSessionAttempts(opts SessionPickOptions) (attempts []sto
 		}
 	}
 
+	var prefixPinnedID uint
+	hasPrefixPin := false
+	if !hasPinned && !stateful && sKey == "" && rKey == "" {
+		if pKey, pHash := prefixAffinityCacheKey(opts); pKey != "" {
+			sessHash = pHash
+			if p.prefixAffinity != nil {
+				if id, ok := p.prefixAffinity.Get(pKey); ok {
+					prefixPinnedID = id
+					hasPrefixPin = true
+				}
+			}
+		}
+	}
+
 	candidates, pickErr := p.PickAttempts(group)
 	if hasPinned {
 		for idx, k := range candidates {
@@ -235,14 +263,7 @@ func (p *Picker) ResolveSessionAttempts(opts SessionPickOptions) (attempts []sto
 					return []store.Key{k}, sessHash, nil
 				}
 				// Soft affinity with anti-flapping: move healthy pinned key to front while keeping fallbacks.
-				if idx > 0 {
-					reordered := make([]store.Key, 0, len(candidates))
-					reordered = append(reordered, k)
-					reordered = append(reordered, candidates[:idx]...)
-					reordered = append(reordered, candidates[idx+1:]...)
-					return reordered, sessHash, nil
-				}
-				return candidates, sessHash, nil
+				return moveCandidateFirst(candidates, idx), sessHash, nil
 			}
 		}
 		// Pinned key is absent, disabled, or cooling down.
@@ -256,6 +277,14 @@ func (p *Picker) ResolveSessionAttempts(opts SessionPickOptions) (attempts []sto
 		return nil, sessHash, pickErr
 	}
 
+	if hasPrefixPin {
+		for idx, k := range candidates {
+			if k.ID == prefixPinnedID {
+				return moveCandidateFirst(candidates, idx), sessHash, nil
+			}
+		}
+	}
+
 	// If stateful conversation starts without a prior pin (e.g. previous_response_id on
 	// first gateway hit or resumed thinking.signature thread), do NOT failover silently
 	// across multiple credentials; stick to the first picked candidate only.
@@ -265,16 +294,27 @@ func (p *Picker) ResolveSessionAttempts(opts SessionPickOptions) (attempts []sto
 	return candidates, sessHash, nil
 }
 
-// BindSession records a successful/active key affinity for the session and response ID.
+// BindSession records a successful/active key affinity for the session and response ID,
+// or updates the isolated prefix-affinity cache for stateless implicit-prefix calls.
 func (p *Picker) BindSession(opts SessionPickOptions, keyID uint) {
-	if p == nil || p.sessions == nil || keyID == 0 {
+	if p == nil || keyID == 0 {
 		return
 	}
-	if sKey, _ := sessionCacheKey(opts); sKey != "" {
-		p.sessions.Set(sKey, keyID)
+	sKey, _ := sessionCacheKey(opts)
+	rKey := responseIDCacheKey(opts.TokenID, opts.ChannelOrGroup, opts.PreviousResponseID)
+	if p.sessions != nil {
+		if sKey != "" {
+			p.sessions.Set(sKey, keyID)
+		}
+		if rKey != "" {
+			p.sessions.Set(rKey, keyID)
+		}
 	}
-	if rKey := responseIDCacheKey(opts.TokenID, opts.ChannelOrGroup, opts.PreviousResponseID); rKey != "" {
-		p.sessions.Set(rKey, keyID)
+	stateful := strings.TrimSpace(opts.StatefulReason) != "" || strings.TrimSpace(opts.PreviousResponseID) != ""
+	if p.prefixAffinity != nil && !stateful && sKey == "" && rKey == "" {
+		if pKey, _ := prefixAffinityCacheKey(opts); pKey != "" {
+			p.prefixAffinity.Set(pKey, keyID)
+		}
 	}
 }
 
@@ -286,4 +326,15 @@ func (p *Picker) BindResponseID(tokenID uint, channelOrGroup, responseID string,
 	if rKey := responseIDCacheKey(tokenID, channelOrGroup, responseID); rKey != "" {
 		p.sessions.Set(rKey, keyID)
 	}
+}
+
+func moveCandidateFirst(candidates []store.Key, idx int) []store.Key {
+	if idx <= 0 || idx >= len(candidates) {
+		return candidates
+	}
+	reordered := make([]store.Key, 0, len(candidates))
+	reordered = append(reordered, candidates[idx])
+	reordered = append(reordered, candidates[:idx]...)
+	reordered = append(reordered, candidates[idx+1:]...)
+	return reordered
 }

@@ -50,9 +50,11 @@ type Config struct {
 	UsageLogQueueSize    int
 	AdminLoginRateLimit  int
 
-	// Compliance headers
-	GatewayUA       string
-	InjectMissingUA bool
+	// Compliance headers & session routing
+	GatewayUA                   string
+	InjectMissingUA             bool
+	AutoPrefixSessionAffinity   bool
+	InjectPrefixOpenCodeSession bool
 }
 
 var (
@@ -101,8 +103,10 @@ func Load() *Config {
 		UsageMaxRows:              envInt("USAGE_MAX_ROWS", 500000),
 		UsageLogQueueSize:         envInt("USAGE_LOG_QUEUE_SIZE", 4096),
 		AdminLoginRateLimit:       envInt("ADMIN_LOGIN_RATE_LIMIT", 10),
-		GatewayUA:                 envStr("GATEWAY_UA", "opencode-go-gateway/2.0"),
-		InjectMissingUA:           envBool("INJECT_MISSING_UA", true),
+		GatewayUA:                   envStr("GATEWAY_UA", "opencode-go-gateway/2.0"),
+		InjectMissingUA:             envBool("INJECT_MISSING_UA", true),
+		AutoPrefixSessionAffinity:   envBool("AUTO_PREFIX_SESSION_AFFINITY", false),
+		InjectPrefixOpenCodeSession: envBool("INJECT_PREFIX_OPENCODE_SESSION", false),
 	}
 	cfgLoaded = true
 	netguard.SetDefaultPolicy(cfg.NetguardPolicy())

@@ -87,3 +87,42 @@ func TestMaskSecret(t *testing.T) {
 		t.Fatalf("long mask = %q", got)
 	}
 }
+
+func TestHashPrefixAffinityDomainSeparationAndNoKeylessFallback(t *testing.T) {
+	defaultMu.Lock()
+	prev := defaultMgr
+	defaultMgr = nil
+	defaultMu.Unlock()
+	defer func() {
+		defaultMu.Lock()
+		defaultMgr = prev
+		defaultMu.Unlock()
+	}()
+
+	if h, ok := HashPrefixAffinity(1, "deepseek-v4.1-flash", "go", "abc123"); ok || h != "" {
+		t.Fatalf("expected HashPrefixAffinity disabled without initialized manager, got (%q, %v)", h, ok)
+	}
+
+	if _, err := Init("", "", "0123456789abcdef0123456789abcdef"); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	p1, ok1 := HashPrefixAffinity(1, "deepseek-v4.1-flash", "go", "digest-a")
+	p2, ok2 := HashPrefixAffinity(1, "deepseek-v4.1-flash", "go", "digest-a")
+	if !ok1 || !ok2 || p1 != p2 || len(p1) != 32 {
+		t.Fatalf("unexpected deterministic prefix affinity hash: (%q,%v) vs (%q,%v)", p1, ok1, p2, ok2)
+	}
+
+	// Length-prefixed framing prevents field-boundary ambiguity when values contain delimiters/newlines.
+	a, _ := HashPrefixAffinity(1, "a|b", "c", "d")
+	b, _ := HashPrefixAffinity(1, "a", "b|c", "d")
+	if a == b {
+		t.Fatalf("expected length-prefixed framing to prevent delimiter collision: %s", a)
+	}
+
+	// Domain-separated from explicit session hash.
+	s := HashSession(1, "digest-a", "deepseek-v4.1-flash", "go")
+	if p1 == s {
+		t.Fatalf("expected prefix affinity hash domain-separated from explicit session hash")
+	}
+}

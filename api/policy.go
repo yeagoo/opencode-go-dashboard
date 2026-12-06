@@ -27,12 +27,14 @@ const (
 )
 
 type requestPolicyContext struct {
-	tok            *store.Token
-	rawSessionID   string
-	sessionSource  string
-	stateful       bool
-	statefulReason string
-	prevResponseID string
+	tok               *store.Token
+	rawSessionID      string
+	sessionSource     string
+	prefixFingerprint string
+	prefixSessionHash string
+	stateful          bool
+	statefulReason    string
+	prevResponseID    string
 }
 
 func extractRequestPolicyContext(c *gin.Context, inbound config.Protocol, rawBody []byte) *requestPolicyContext {
@@ -50,6 +52,12 @@ func extractRequestPolicyContext(c *gin.Context, inbound config.Protocol, rawBod
 		}
 		if json.Unmarshal(rawBody, &probe) == nil {
 			pol.prevResponseID = strings.TrimSpace(probe.PreviousResponseID)
+		}
+	}
+	if pol.rawSessionID == "" && !pol.stateful && pol.prevResponseID == "" && config.Get().AutoPrefixSessionAffinity {
+		if fp, _ := pool.ExtractPrefixFingerprint(inbound, rawBody); fp != "" {
+			pol.prefixFingerprint = fp
+			pol.sessionSource = "prefix_fingerprint"
 		}
 	}
 	c.Set(ctxPolicyKey, pol)
@@ -89,12 +97,13 @@ func checkChannelPolicy(pol *requestPolicyContext, _ int, _ config.Upstream, gro
 
 func pickChannelAttempts(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, route config.ModelRoute, group string) ([]store.Key, *attemptResult) {
 	var tokenID uint
-	var rawSess, prevResp, statefulReason string
+	var rawSess, prefixFP, prevResp, statefulReason string
 	if pol != nil {
 		if pol.tok != nil {
 			tokenID = pol.tok.ID
 		}
 		rawSess = pol.rawSessionID
+		prefixFP = pol.prefixFingerprint
 		prevResp = pol.prevResponseID
 		statefulReason = pol.statefulReason
 	}
@@ -103,11 +112,15 @@ func pickChannelAttempts(c *gin.Context, p *pool.Picker, pol *requestPolicyConte
 		ChannelOrGroup:     group,
 		RouteID:            route.ID,
 		RawSessionID:       rawSess,
+		PrefixFingerprint:  prefixFP,
 		PreviousResponseID: prevResp,
 		StatefulReason:     statefulReason,
 	}
 	attempts, sessHash, err := p.ResolveSessionAttempts(opts)
 	if sessHash != "" {
+		if pol != nil && pol.sessionSource == "prefix_fingerprint" {
+			pol.prefixSessionHash = sessHash
+		}
 		if t := getAttemptTracker(c); t != nil {
 			t.sessionIDHash = sessHash
 		}
@@ -189,7 +202,43 @@ func applyGatewayOutboundHeaders(dst, src http.Header, cfg *config.Config, upstr
 				dst.Set("x-opencode-session", "gw-session")
 			}
 		}
+		return
 	}
+
+	// Optional experiment: when explicitly enabled, forward hashed implicit prefix session
+	// as x-opencode-session for Go chat/messages/responses ONLY if the client supplied no
+	// native session header.
+	if cfg != nil && cfg.InjectPrefixOpenCodeSession && upstream == config.UpstreamGo &&
+		strings.HasPrefix(rawSessionID, "pfp-") &&
+		!hasClientSessionHeader(src) &&
+		strings.TrimSpace(dst.Get("x-opencode-session")) == "" {
+		dst.Set("x-opencode-session", rawSessionID)
+	}
+}
+
+func hasClientSessionHeader(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	for _, name := range []string{"x-opencode-session", "x-session-id", "anthropic-session-id", "x-claude-session"} {
+		if strings.TrimSpace(h.Get(name)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// allowChannelFailover reports whether the outer channel loop may try the next
+// configured upstream. Stateful requests that already dispatched an upstream call
+// must never silently migrate to another channel.
+func allowChannelFailover(c *gin.Context, pol *requestPolicyContext, result attemptResult, ui, total int) bool {
+	if !result.Retryable || ui+1 >= total {
+		return false
+	}
+	if pol != nil && pol.stateful && c != nil && c.GetBool(ctxUpstreamDispatchedKey) {
+		return false
+	}
+	return true
 }
 
 type outboundWriteTracker struct {

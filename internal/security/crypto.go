@@ -214,6 +214,21 @@ func HashSession(tokenID uint, sessionID, routeID, quotaScope string) string {
 	return m.HashSession(tokenID, sessionID, routeID, quotaScope)
 }
 
+// HashPrefixAffinity computes a domain-separated, length-prefixed HMAC-SHA256 digest
+// for implicit prefix-fingerprint affinity. It returns ("", false) when the default
+// security manager is not initialized, refusing any keyless hash fallback.
+func HashPrefixAffinity(tokenID uint, routeID, quotaScope, prefixDigest string) (string, bool) {
+	m, err := getDefault()
+	if err != nil {
+		return "", false
+	}
+	d := strings.TrimSpace(prefixDigest)
+	if d == "" {
+		return "", false
+	}
+	return m.HashPrefixAffinity(tokenID, routeID, quotaScope, d), true
+}
+
 // EncryptSecret encrypts plaintext using AES-256-GCM with a random 12-byte nonce.
 func (m *Manager) EncryptSecret(plaintext string) (string, error) {
 	nonce := make([]byte, m.aead.NonceSize())
@@ -262,6 +277,22 @@ func (m *Manager) HashSession(tokenID uint, sessionID, routeID, quotaScope strin
 		strings.TrimSpace(sessionID),
 		strings.TrimSpace(routeID),
 		strings.TrimSpace(quotaScope),
+	)
+	mac := hmacSHA256Raw(m.sessionPepper, payload)
+	return hex.EncodeToString(mac[:16])
+}
+
+// HashPrefixAffinity derives a versioned, length-prefixed HMAC-SHA256 affinity key
+// for implicit conversation prefixes under an isolated domain namespace.
+func (m *Manager) HashPrefixAffinity(tokenID uint, routeID, quotaScope, prefixDigest string) string {
+	r := strings.TrimSpace(routeID)
+	q := strings.TrimSpace(quotaScope)
+	d := strings.TrimSpace(prefixDigest)
+	payload := fmt.Sprintf("pfp:v1|t=%d|r=%d:%s|q=%d:%s|d=%d:%s",
+		tokenID,
+		len(r), r,
+		len(q), q,
+		len(d), d,
 	)
 	mac := hmacSHA256Raw(m.sessionPepper, payload)
 	return hex.EncodeToString(mac[:16])

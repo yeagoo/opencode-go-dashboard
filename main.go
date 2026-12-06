@@ -106,6 +106,11 @@ func main() {
 	} else {
 		log.Printf("  cf access guard    : disabled")
 	}
+	if cfg.AutoPrefixSessionAffinity {
+		log.Printf("  prefix affinity    : enabled (inject_upstream_header=%v)", cfg.InjectPrefixOpenCodeSession)
+	} else {
+		log.Printf("  prefix affinity    : disabled")
+	}
 	log.Printf("  models             : %d registered", len(config.AllModels()))
 	log.Printf("  mappings           : %d configured", len(config.AllModelMappings()))
 
