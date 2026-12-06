@@ -312,7 +312,7 @@ func proxyGoUpstream(c *gin.Context, p *pool.Picker, pol *requestPolicyContext, 
 	rawSess := ""
 	if pol != nil {
 		rawSess = pol.rawSessionID
-		if rawSess == "" && pol.prefixSessionHash != "" && config.Get().InjectPrefixOpenCodeSession {
+		if rawSess == "" && pol.prefixSessionHash != "" {
 			rawSess = "pfp-" + pol.prefixSessionHash
 		}
 	}
@@ -617,28 +617,43 @@ func setContentLength(req *http.Request, n int) {
 	req.Header.Set("Content-Length", strconv.Itoa(n))
 }
 
-// copyForwardHeaders forwards client headers to the upstream request while
-// stripping hop-by-hop and client auth headers.
+// copyForwardHeaders forwards safe client headers to the upstream request while
+// stripping hop-by-hop, client auth, and ingress reverse-proxy / CDN headers
+// (such as Cloudflare Cf-* / Cdn-Loop / X-Forwarded-*) that can trigger upstream
+// Cloudflare error 1000 or leak proxy topology.
 func copyForwardHeaders(dst, src http.Header) {
 	skip := map[string]bool{
-		"Authorization":    true,
-		"X-Api-Key":        true,
-		"Api-Key":          true,
-		"X-Goog-Api-Key":   true,
-		"Cookie":           true,
-		"Content-Length":   true,
-		"Content-Encoding": true,
-		"Host":             true,
-		"Accept-Encoding":  true,
+		"Authorization":            true,
+		"X-Api-Key":                true,
+		"Api-Key":                  true,
+		"X-Goog-Api-Key":           true,
+		"Cookie":                   true,
+		"Content-Length":           true,
+		"Content-Encoding":         true,
+		"Host":                     true,
+		"Accept-Encoding":          true,
+		"Cdn-Loop":                 true,
+		"Forwarded":                true,
+		"X-Real-Ip":                true,
+		"True-Client-Ip":           true,
+		"Via":                      true,
+		"X-Original-Forwarded-For": true,
 	}
 	for k, vs := range src {
-		if skip[http.CanonicalHeaderKey(k)] || isHopHeader(k) {
+		canon := http.CanonicalHeaderKey(k)
+		if skip[canon] || isHopHeader(k) || isIngressProxyHeader(canon) {
 			continue
 		}
 		for _, v := range vs {
 			dst.Add(k, v)
 		}
 	}
+}
+
+func isIngressProxyHeader(canonKey string) bool {
+	return strings.HasPrefix(canonKey, "Cf-") ||
+		strings.HasPrefix(canonKey, "X-Forwarded-") ||
+		strings.HasPrefix(canonKey, "X-Envoy-")
 }
 
 // injectUpstreamAuth attaches the selected upstream key to the outbound

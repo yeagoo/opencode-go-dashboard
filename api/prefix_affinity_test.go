@@ -21,6 +21,7 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 		mu              sync.Mutex
 		seenGoAuths     []string
 		seenGoSessions  []string
+		seenGoHeaders   []http.Header
 		failAuthWith429 string
 		failGoWith500   bool
 		ollamaHits      int
@@ -31,6 +32,7 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 		sess := r.Header.Get("x-opencode-session")
 		seenGoAuths = append(seenGoAuths, auth)
 		seenGoSessions = append(seenGoSessions, sess)
+		seenGoHeaders = append(seenGoHeaders, r.Header.Clone())
 		do429 := failAuthWith429 != "" && auth == failAuthWith429
 		do500 := failGoWith500
 		mu.Unlock()
@@ -137,7 +139,8 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 	}
 
 	// 1. Multi-turn conversation A without x-opencode-session sticks to the same Go key across turns,
-	//    and does NOT inject x-opencode-session upstream by default.
+	//    sends the same stable pfp-<hash> x-opencode-session to satisfy OpenCode Go's session requirement,
+	//    and strips all Cloudflare / reverse-proxy ingress headers.
 	convATurn1 := map[string]any{
 		"model": "deepseek-v4.1-flash",
 		"messages": []map[string]any{
@@ -165,8 +168,18 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 			{"role": "user", "content": "Check race detector."},
 		},
 	}
+	cfIngressHeaders := map[string]string{
+		"Cf-Ray":                  "a65c4ef62abe1476-LAX",
+		"Cf-Connecting-Ip":        "203.0.113.10",
+		"Cf-Visitor":              `{"scheme":"https"}`,
+		"Cf-Access-Jwt-Assertion": "secret.cf.jwt",
+		"Cdn-Loop":                "cloudflare; loops=1",
+		"X-Forwarded-For":         "203.0.113.10",
+		"X-Forwarded-Proto":       "https",
+		"X-Real-Ip":               "203.0.113.10",
+	}
 	for idx, body := range []map[string]any{convATurn1, convATurn2, convATurn3} {
-		if w := post("/v1/chat/completions", body, nil); w.Code != http.StatusOK {
+		if w := post("/v1/chat/completions", body, cfIngressHeaders); w.Code != http.StatusOK {
 			t.Fatalf("convA turn %d status=%d body=%s", idx+1, w.Code, w.Body.String())
 		}
 	}
@@ -176,9 +189,15 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 		t.Fatalf("expected convA turns 1..3 to stick to the same Go key, got %v", seenGoAuths)
 	}
 	convAKey := seenGoAuths[0]
-	for i, s := range seenGoSessions {
-		if s != "" {
-			t.Fatalf("expected no synthetic x-opencode-session injected by default (turn %d got %q)", i+1, s)
+	if len(seenGoSessions[0]) != len("pfp-")+32 || seenGoSessions[0][:4] != "pfp-" ||
+		seenGoSessions[0] != seenGoSessions[1] || seenGoSessions[1] != seenGoSessions[2] {
+		t.Fatalf("expected stable pfp-<hash> x-opencode-session across convA turns, got %v", seenGoSessions)
+	}
+	for i, h := range seenGoHeaders {
+		for _, forbidden := range []string{"Cf-Ray", "Cf-Connecting-Ip", "Cf-Visitor", "Cf-Access-Jwt-Assertion", "Cdn-Loop", "X-Forwarded-For", "X-Forwarded-Proto", "X-Real-Ip"} {
+			if got := h.Get(forbidden); got != "" {
+				t.Fatalf("turn %d leaked ingress proxy header %s=%q to upstream", i+1, forbidden, got)
+			}
 		}
 	}
 	mu.Unlock()
@@ -216,18 +235,16 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 		t.Fatalf("expected failover to switch away from 429 key %s", convAKey)
 	}
 
-	// 4. Optional experiment: InjectPrefixOpenCodeSession=true injects pfp-<hash> when client sends no session header.
-	cfgCopy := *config.Get()
-	cfgCopy.InjectPrefixOpenCodeSession = true
-	config.ResetForTest(&cfgCopy)
-	if w := post("/v1/chat/completions", convB, nil); w.Code != http.StatusOK {
-		t.Fatalf("convB with inject header status=%d", w.Code)
+	// 4. Client-provided x-session-id is preserved without adding a conflicting x-opencode-session.
+	if w := post("/v1/chat/completions", convB, map[string]string{"x-session-id": "client-native-sess"}); w.Code != http.StatusOK {
+		t.Fatalf("convB with x-session-id status=%d", w.Code)
 	}
 	mu.Lock()
-	injected := seenGoSessions[len(seenGoSessions)-1]
+	lastHdr := seenGoHeaders[len(seenGoHeaders)-1]
 	mu.Unlock()
-	if len(injected) != len("pfp-")+32 || injected[:4] != "pfp-" {
-		t.Fatalf("expected hashed pfp- x-opencode-session when experiment enabled, got %q", injected)
+	if lastHdr.Get("x-session-id") != "client-native-sess" || lastHdr.Get("x-opencode-session") != "" {
+		t.Fatalf("expected x-session-id preserved without duplicate x-opencode-session, got x-session-id=%q x-opencode-session=%q",
+			lastHdr.Get("x-session-id"), lastHdr.Get("x-opencode-session"))
 	}
 
 	// 5. Stateful Messages request (thinking.signature) failing on Go (500) MUST NOT cross-channel failover to Ollama.
@@ -259,13 +276,14 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 		t.Fatalf("expected stateful request NEVER to failover to Ollama, got %d hits", gotOllamaHits)
 	}
 
-	// 6. Disabling AutoPrefixSessionAffinity restores pure round-robin across turns without session headers.
+	// 6. Disabling AutoPrefixSessionAffinity restores pure round-robin across turns without session headers,
+	//    while still supplying a unique per-request gw-<hex> x-opencode-session so OpenCode Go never returns 400.
 	cfgOff := *config.Get()
 	cfgOff.AutoPrefixSessionAffinity = false
-	cfgOff.InjectPrefixOpenCodeSession = false
 	config.ResetForTest(&cfgOff)
 	mu.Lock()
 	seenGoAuths = nil
+	seenGoSessions = nil
 	mu.Unlock()
 	for i := 0; i < 4; i++ {
 		if w := post("/v1/chat/completions", convATurn1, nil); w.Code != http.StatusOK {
@@ -274,11 +292,21 @@ func TestAutoPrefixSessionAffinityAndStatefulChannelLock(t *testing.T) {
 	}
 	mu.Lock()
 	distinct := map[string]bool{}
+	distinctSessions := map[string]bool{}
 	for _, a := range seenGoAuths {
 		distinct[a] = true
+	}
+	for _, s := range seenGoSessions {
+		if len(s) != len("gw-")+16 || s[:3] != "gw-" {
+			t.Fatalf("expected unique gw-<16hex> x-opencode-session when prefix affinity disabled, got %q", s)
+		}
+		distinctSessions[s] = true
 	}
 	mu.Unlock()
 	if len(distinct) < 2 {
 		t.Fatalf("expected round-robin across both keys when AutoPrefixSessionAffinity=false, got %v", seenGoAuths)
+	}
+	if len(distinctSessions) != 4 {
+		t.Fatalf("expected unique per-request x-opencode-session when prefix affinity disabled, got %v", seenGoSessions)
 	}
 }

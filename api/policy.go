@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/yeagoo/opencode-go-dashboard/config"
+	"github.com/yeagoo/opencode-go-dashboard/internal/security"
 	"github.com/yeagoo/opencode-go-dashboard/pool"
 	"github.com/yeagoo/opencode-go-dashboard/protocol"
 	"github.com/yeagoo/opencode-go-dashboard/store"
@@ -193,39 +194,26 @@ func applyGatewayOutboundHeaders(dst, src http.Header, cfg *config.Config, upstr
 		return
 	}
 
-	// OpenCode Go Google Gemini endpoints reject requests without x-opencode-session.
-	if proto == config.ProtocolGenerateContent && upstream == config.UpstreamGo {
-		if strings.TrimSpace(dst.Get("x-opencode-session")) == "" {
-			if strings.TrimSpace(rawSessionID) != "" {
-				dst.Set("x-opencode-session", strings.TrimSpace(rawSessionID))
-			} else {
-				dst.Set("x-opencode-session", "gw-session")
-			}
-		}
+	// OpenCode Go strictly requires x-opencode-session (or x-session-id on chat/messages/responses)
+	// on all generative endpoints; requests without one fail with HTTP 400 MissingSessionID.
+	if upstream != config.UpstreamGo {
 		return
 	}
-
-	// Optional experiment: when explicitly enabled, forward hashed implicit prefix session
-	// as x-opencode-session for Go chat/messages/responses ONLY if the client supplied no
-	// native session header.
-	if cfg != nil && cfg.InjectPrefixOpenCodeSession && upstream == config.UpstreamGo &&
-		strings.HasPrefix(rawSessionID, "pfp-") &&
-		!hasClientSessionHeader(src) &&
-		strings.TrimSpace(dst.Get("x-opencode-session")) == "" {
-		dst.Set("x-opencode-session", rawSessionID)
+	if strings.TrimSpace(dst.Get("x-opencode-session")) != "" {
+		return
 	}
-}
-
-func hasClientSessionHeader(h http.Header) bool {
-	if h == nil {
-		return false
+	if proto != config.ProtocolGenerateContent && strings.TrimSpace(dst.Get("x-session-id")) != "" {
+		return
 	}
-	for _, name := range []string{"x-opencode-session", "x-session-id", "anthropic-session-id", "x-claude-session"} {
-		if strings.TrimSpace(h.Get(name)) != "" {
-			return true
-		}
+	if s := strings.TrimSpace(rawSessionID); s != "" {
+		dst.Set("x-opencode-session", s)
+		return
 	}
-	return false
+	if hexID, err := security.GenerateRandomHex(8); err == nil && hexID != "" {
+		dst.Set("x-opencode-session", "gw-"+hexID)
+		return
+	}
+	dst.Set("x-opencode-session", "gw-session")
 }
 
 // allowChannelFailover reports whether the outer channel loop may try the next
